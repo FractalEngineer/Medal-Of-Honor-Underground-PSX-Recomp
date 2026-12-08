@@ -1,9 +1,9 @@
 diff --git a/docs/EXIT_CODES.md b/docs/EXIT_CODES.md
 new file mode 100644
-index 00000000..c5270c15
+index 00000000..cdf50370
 --- /dev/null
 +++ b/docs/EXIT_CODES.md
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,27 @@
 +# Startup exit codes
 +
 +The runtime returns a small, stable set of process exit codes so a launcher
@@ -25,21 +25,6 @@ index 00000000..c5270c15
 +| 10 | `PSX_EXIT_MOD_PLAN` | The selected mod plan could not be resolved or activated. |
 +| 11 | `PSX_EXIT_RENDERER` | The window/graphics backend could not be created. |
 +
-+## `[game] strict_disc_id`
-+
-+A readable disc whose serial does not match the title used to warn and boot
-+anyway. With:
-+
-+```toml
-+[game]
-+strict_disc_id = true
-+```
-+
-+the runtime refuses it with `PSX_EXIT_WRONG_DISC` and prints/launcher-shows the
-+identity warning. Multi-disc sets are still checked disc by disc through
-+`[game] disc_serials`. Titles that accept several regions, or deliberately
-+boot odd images, simply leave the key out (the default).
-+
 +## Launcher use
 +
 +A launcher can map the codes it knows to one-line messages and leave 1
@@ -47,10 +32,10 @@ index 00000000..c5270c15
 +replace a successful session's 0, and no code is reused for a different
 +meaning.
 diff --git a/docs/MOD_PACKAGES.md b/docs/MOD_PACKAGES.md
-index add12a43..69760086 100644
+index 67e71222..46eb59a1 100644
 --- a/docs/MOD_PACKAGES.md
 +++ b/docs/MOD_PACKAGES.md
-@@ -1399,3 +1399,22 @@ callbacks. Address collisions or capacity failures reject the launch through
+@@ -1353,3 +1353,21 @@ callbacks. Address collisions or capacity failures reject the launch through
  always-on direct implementations. Every session rearms its selected plan.
  Replacement overrides cannot be selected as netplay local-view plugins: they
  change shared execution rather than only sandboxed presentation.
@@ -69,56 +54,9 @@ index add12a43..69760086 100644
 +
 +The runtime resolves the plan over a copy of the player's selection, applies
 +the overrides through the same catalog validation as the launcher ABI, and
-+restores the saved selection before `install_plan()` persists it. Overrides
-+therefore apply to the session only; `mods/state.toml` stays the player's.
-+Unknown package, feature or option ids fail the launch with
-+`PSX_EXIT_MOD_PLAN` instead of being ignored.
-diff --git a/generated/OpenBIOS.emitter.sha b/generated/OpenBIOS.emitter.sha
-index 41eb79eb..f91dbb1e 100644
---- a/generated/OpenBIOS.emitter.sha
-+++ b/generated/OpenBIOS.emitter.sha
-@@ -1 +1 @@
--58ed97502c77b329a79002a6fac9b6a1e0fe269c51fe078a724d8e30530eb54b
-+d61601355b6dfed302f90d0076a48a859f09397c6421a581b4fc565f35bf1ae0
-diff --git a/recompiler/src/config_loader.cpp b/recompiler/src/config_loader.cpp
-index ea413b55..e2af3405 100644
---- a/recompiler/src/config_loader.cpp
-+++ b/recompiler/src/config_loader.cpp
-@@ -1928,6 +1928,11 @@ GameConfig load_game_config(const fs::path& config_path_in) {
-     auto required_disc_sha256=required_hashes("required_disc_sha256");
-     auto required_disc_fps=required_hashes("required_disc_fps");
- 
-+    // Opt-in hard serial gate for direct/launcher starts.
-+    bool strict_disc_id = false;
-+    if (game.contains("strict_disc_id"))
-+        strict_disc_id = toml::find<bool>(game, "strict_disc_id");
-+
-     // [netplay] mount / TOC policy for online (see DiscIdentity::disc_fp).
-     bool netplay_require_cue = false;
-     int netplay_required_tracks = 0;
-@@ -3007,6 +3012,7 @@ GameConfig load_game_config(const fs::path& config_path_in) {
-         /*disc_sha1*/        disc_sha1,
-         /*required_disc_sha256*/ required_disc_sha256,
-         /*required_disc_fps*/ required_disc_fps,
-+        /*strict_disc_id*/    strict_disc_id,
-         /*netplay_require_cue*/ netplay_require_cue,
-         /*netplay_required_tracks*/ netplay_required_tracks,
-         /*has_netplay_required_leadout*/ has_netplay_required_leadout,
-diff --git a/recompiler/src/config_loader.h b/recompiler/src/config_loader.h
-index 5237049c..d644887d 100644
---- a/recompiler/src/config_loader.h
-+++ b/recompiler/src/config_loader.h
-@@ -1072,6 +1072,10 @@ struct GameConfig {
-     std::vector<std::string> required_disc_sha256;
-     // Optional original mount/TOC identities; same canonical disc_fp as netplay.
-     std::vector<std::string> required_disc_fps;
-+    // Opt-in: refuse a readable disc whose serial does not match this title
-+    // (PSX_EXIT_WRONG_DISC) instead of warning and booting. Multi-disc sets
-+    // use the per-disc serial above, so a set is still checked disc by disc.
-+    bool                  strict_disc_id = false;
- 
-     // [netplay] disc mount policy (portable across psxrecomp titles).
-     // Data-track CRC proves "right game"; these prove "same CD geometry"
++never touches the saved selection. Overrides therefore apply to the session
++only; `mods/state.toml` stays the player's. Unknown package, feature or option
++ids fail the launch with `PSX_EXIT_MOD_PLAN` instead of being ignored.
 diff --git a/runtime/include/mod_launcher_overrides.h b/runtime/include/mod_launcher_overrides.h
 new file mode 100644
 index 00000000..cb9fdc01
@@ -186,10 +124,11 @@ index 00000000..b35d0afe
 +    PSX_EXIT_RENDERER = 11,
 +};
 diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
-index 292a5b5c..e2dd9ef0 100644
+index 5431d683..ea7e04ff 100644
 --- a/runtime/src/main.cpp
 +++ b/runtime/src/main.cpp
-@@ -1,5 +1,7 @@
+@@ -1,6 +1,8 @@
+ #include <recomp_input.h>
  #include "audio_sync.h"
  #include "audio_catchup.h"
 +#include "psx_exit_codes.h"
@@ -197,11 +136,10 @@ index 292a5b5c..e2dd9ef0 100644
  /* main.cpp — Phase 3 runtime entry point.
   *
   * Loads BIOS ROM, initializes CPU state + SDL display, calls into
-@@ -3245,25 +3247,43 @@ static DiscValidation validate_disc_image(const std::filesystem::path& selected_
-     return v;
+@@ -3334,16 +3336,24 @@ static void wrong_disc_notice(const std::string& sentence) {
+                                  sentence.c_str(), NULL);
  }
  
-+static bool g_strict_disc_id = false;
 +/* Why the last validate_disc_for_launch() refused the image. The resolver
 + * returns an empty path for several different reasons; main() reports this
 + * code so a launcher can tell "no disc chosen" from "wrong region". */
@@ -209,6 +147,7 @@ index 292a5b5c..e2dd9ef0 100644
 +
  static bool validate_disc_for_launch(const std::filesystem::path& path,
                                       const std::string& game_id) {
+     s_wrong_disc_sentence.clear();
 +    g_disc_failure_code = PSX_EXIT_NO_DISC;
      std::string identity_error;
      if (!PSXRecompV4::required_original_disc_matches(path, &identity_error)) {
@@ -222,19 +161,15 @@ index 292a5b5c..e2dd9ef0 100644
          launcher_warning("Disc Image Not Found", v.detail + "\n\nSelected path:\n" + path.string());
          return false;
      }
-     if (!v.has_header || !v.id_matches) {
-+        const std::string message =
-+            v.detail + "\n\nThis may be the wrong game or a corrupt image.";
-+        if (g_strict_disc_id) {
-+            g_disc_failure_code = PSX_EXIT_WRONG_DISC;
-+            launcher_warning("Wrong Disc Image",
-+                message + "\n\nThis recomp refuses a disc it cannot identify.");
-+            return false;
-+        }
-         launcher_warning("Disc Image Warning",
--            v.detail + "\n\nThis may be the wrong game or a corrupt image. The runtime will try to run it anyway.");
-+            message + " The runtime will try to run it anyway.");
-     }
+@@ -3351,6 +3361,7 @@ static bool validate_disc_for_launch(const std::filesystem::path& path,
+      * Until then a start from the command line warned and
+      * ran another game's disc on this game's code. */
+     if (!v.wrong_disc.empty()) {
++        g_disc_failure_code = PSX_EXIT_WRONG_DISC;
+         s_wrong_disc_sentence = v.wrong_disc;
+         wrong_disc_notice(v.wrong_disc);
+         return false;
+@@ -3365,6 +3376,7 @@ static bool validate_disc_for_launch(const std::filesystem::path& path,
      const auto resolved = PSXRecompV4::resolve_disc_path(path);
      const auto companion = PSXRecompV4::check_sbi_setup(resolved.data, resolved.mount);
      if (!companion.ready) {
@@ -242,10 +177,10 @@ index 292a5b5c..e2dd9ef0 100644
          launcher_warning("SBI file required", companion.message);
          return false;
      }
-@@ -17842,6 +17862,47 @@ int main(int argc, char** argv) {
-         cli_path_arg_storage.push_back(std::move(best));
-         return cli_path_arg_storage.back().c_str();
-     };
+@@ -20183,6 +20195,47 @@ int main(int argc, char** argv) {
+     PsxNetplayConfig net_cfg;
+     psx_netplay_config_defaults(&net_cfg);
+     psx_netplay_apply_env(&net_cfg);  /* CLI flags below win over env */
 +    /* Session-scoped mod overrides. A launcher owns the game page and needs
 +     * to start the same install with a different feature/option set without
 +     * rewriting the player's mods/state.toml. Parsing is strict so a typo in
@@ -287,21 +222,10 @@ index 292a5b5c..e2dd9ef0 100644
 +            package_id.c_str(), feature_id.c_str(),
 +            option_id.c_str(), value.c_str()) != 0;
 +    };
-     PsxNetplayConfig net_cfg;
-     psx_netplay_config_defaults(&net_cfg);
-     psx_netplay_apply_env(&net_cfg);  /* CLI flags below win over env */
-@@ -17850,6 +17911,10 @@ int main(int argc, char** argv) {
+     /* Parse args.
+      *   --bios <path>       override the compile-time BIOS path
       *   --game <toml>       load a game config (single source of truth for
-      *                       disc / memcard / window title / debug port)
-      *   --disc <path>       override the game config disc path
-+     *   --mod-feature <pkg>/<feature>=on|off
-+     *                       enable/disable a mod feature for this launch only
-+     *   --mod-option <pkg>/<feature>/<option>=<value>
-+     *                       override one mod option for this launch only
-      *   --debug-port <n>    override the TCP debug-server port (multi-instance)
-      *   --memcard-dir <path> override card/save/options state (multi-instance)
-      *   --renderer <name>   override the renderer: software|opengl|vulkan
-@@ -17877,6 +17942,20 @@ int main(int argc, char** argv) {
+@@ -20230,6 +20283,20 @@ int main(int argc, char** argv) {
              game_config_path = consume_path_arg(i);
          } else if (std::strcmp(argv[i], "--disc") == 0 && i + 1 < argc) {
              disc_override_path = consume_path_arg(i);
@@ -320,90 +244,134 @@ index 292a5b5c..e2dd9ef0 100644
 +                return PSX_EXIT_USAGE;
 +            }
          } else if (std::strcmp(argv[i], "--debug-port") == 0 && i + 1 < argc) {
+ #if PSX_HAS_TCP_DEBUG
              cli_debug_port = std::atoi(argv[++i]);
-         } else if (std::strcmp(argv[i], "--memcard-dir") == 0 && i + 1 < argc) {
-@@ -17979,7 +18058,7 @@ int main(int argc, char** argv) {
-             const auto own = PSXRecompV4::regional::self.parent_path() / "game.toml";
-             if (!std::filesystem::is_regular_file(own)) {
-                 std::fprintf(stderr, "Missing regional backend game.toml\n");
--                return 1;
-+                return PSX_EXIT_GAME_CONFIG;
-             }
-             default_game_config_storage = own.string();
-             game_config_path = default_game_config_storage.c_str();
-@@ -18119,6 +18198,7 @@ int main(int argc, char** argv) {
-             game_disc_crc     = gc.disc_crc;
-             PSXRecompV4::required_disc_sha256() = gc.required_disc_sha256;
-             PSXRecompV4::required_disc_fps() = gc.required_disc_fps;
-+            g_strict_disc_id = gc.strict_disc_id;
-             resolved_audio_buffer_ms = gc.runtime.audio_buffer_ms;
-             g_netplay_disc_expect.require_cue = gc.netplay_require_cue;
-             g_netplay_disc_expect.required_tracks = gc.netplay_required_tracks;
-@@ -18784,7 +18864,7 @@ int main(int argc, char** argv) {
-         } catch (const std::exception& ex) {
-             std::fprintf(stderr, "psxrecomp: failed to load --game %s: %s\n",
-                          game_config_path, ex.what());
+@@ -21202,7 +21269,7 @@ int main(int argc, char** argv) {
+                 (std::string("This program could not read its configuration file and cannot start.\n\n") +
+                  game_config_path + "\n\n" + ex.what()).c_str());
+             psx_crash_trace_set_exit_origin("start_refused");
 -            return 1;
 +            return PSX_EXIT_GAME_CONFIG;
          }
      }
  #if defined(RECOMP_LAUNCHER)
-@@ -20372,7 +20452,7 @@ int main(int argc, char** argv) {
-             resolved_disc, disc_override_path, game_id, argv[0]);
+@@ -22764,13 +22831,14 @@ int main(int argc, char** argv) {
+             /* The disc check has shown its box (a person's start) and printed
+              * its line; the report gets the kind and that sentence. */
+             return refuse_start("wrong_disc", "Disc verification failed",
+-                                s_wrong_disc_sentence, disc_messages);
++                                s_wrong_disc_sentence, disc_messages,
++                                PSX_EXIT_WRONG_DISC);
+         }
          if (game_config_path && resolved_disc.empty()) {
              std::fprintf(stderr, "psxrecomp: no disc image selected; exiting.\n");
--            return 1;
-+            return g_disc_failure_code;
+             return refuse_start("no_disc", "No disc selected",
+                 "No disc image was selected, so the game cannot start.",
+-                disc_messages);
++                disc_messages, g_disc_failure_code);
          }
      }
  
-@@ -20389,12 +20469,12 @@ int main(int argc, char** argv) {
-                                  ? "psxrecomp: cannot apply netplay mods: %s\n"
-                                  : "psxrecomp: cannot clear mods for netplay: %s\n",
+@@ -22789,13 +22857,15 @@ int main(int argc, char** argv) {
                               mod_error.c_str());
--                return 1;
-+                return PSX_EXIT_MOD_PLAN;
+                 return refuse_start("mods", "Mods could not be switched off",
+                     "A netplay match runs without mods, and they could not be "
+-                    "switched off, so the match cannot start.\n\n" + mod_error);
++                    "switched off, so the match cannot start.\n\n" + mod_error,
++                    s_player_message_seq, PSX_EXIT_MOD_PLAN);
              }
          } else if (!PSXRecompV4::mod_runtime_commit(resolved_disc, &mod_error)) {
              std::fprintf(stderr, "psxrecomp: cannot launch with selected mods: %s\n",
                           mod_error.c_str());
--            return 1;
-+            return PSX_EXIT_MOD_PLAN;
+             return refuse_start("mods", "Mods could not be applied",
+-                "The game cannot start with the selected mods.\n\n" + mod_error);
++                "The game cannot start with the selected mods.\n\n" + mod_error,
++                s_player_message_seq, PSX_EXIT_MOD_PLAN);
          }
          timing.success();
      }
-@@ -20614,7 +20694,7 @@ session_reboot:
-         std::fprintf(stderr, "psxrecomp: BIOS activate failed for %s%s\n",
-                      bios_path_str.c_str(),
-                      rematch_session ? " (rematch)" : "");
--        return 1;
-+        return PSX_EXIT_BIOS;
+@@ -22958,7 +23028,7 @@ int main(int argc, char** argv) {
+         return refuse_start(psx_bios_registry_count == 0 ? "setup_program" : "no_bios",
+             "No PlayStation BIOS selected",
+             "No PlayStation BIOS was selected, so the game cannot start.",
+-            bios_messages);
++            bios_messages, PSX_EXIT_BIOS);
+     }
+     /* memcard_dir was resolved to its default before the launcher (above). */
+ 
+@@ -23043,7 +23113,7 @@ session_reboot:
+             return refuse_start("bios_mismatch", "PlayStation BIOS could not be used",
+                 "The PlayStation BIOS could not be made active, so the game "
+                 "cannot start.\n\n" + bios_path_str,
+-                activate_messages);
++                activate_messages, PSX_EXIT_BIOS);
+         }
      }
      if (rematch_session) {
-         std::fprintf(stdout,
-@@ -21002,7 +21082,7 @@ session_reboot:
-         detail += "\n\nIf this is a .cue, check that every FILE line it names "
-                   "exists next to it; selecting the .bin directly also works.";
+@@ -23448,7 +23518,7 @@ session_reboot:
+         const unsigned mount_messages = s_player_message_seq;
          launcher_warning("Disc Could Not Be Mounted", detail);
--        return 1;
-+        return PSX_EXIT_DISC_MOUNT;
+         return refuse_start("disc_not_mounted", "Disc Could Not Be Mounted",
+-                            detail, mount_messages);
++                            detail, mount_messages, PSX_EXIT_DISC_MOUNT);
      }
      /* Register the roster so the mounted image can still be changed once the
       * game runs (debug server `disc_select`). Take the current index from what
-@@ -21351,7 +21431,7 @@ session_reboot:
-     );
-     if (!sdl_window) {
+@@ -23772,7 +23842,8 @@ session_reboot:
+             std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+             return refuse_start("video_init", "Game window could not be opened",
+                 std::string("The video system could not be started, so the game "
+-                            "cannot start.\n\nSDL_Init: ") + SDL_GetError());
++                            "cannot start.\n\nSDL_Init: ") + SDL_GetError(),
++                s_player_message_seq, PSX_EXIT_RENDERER);
+         }
+     }
+     load_input_config(argv[0]);
+@@ -23903,7 +23974,8 @@ session_reboot:
          std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
--        return 1;
-+        return PSX_EXIT_RENDERER;
+         return refuse_start("video_init", "Game window could not be opened",
+             std::string("The game window could not be created, so the game "
+-                        "cannot start.\n\nSDL_CreateWindow: ") + SDL_GetError());
++                        "cannot start.\n\nSDL_CreateWindow: ") + SDL_GetError(),
++            s_player_message_seq, PSX_EXIT_RENDERER);
      }
      psx_apply_window_icon(sdl_window, argv[0]);
-     s_window_fullscreen = {};
+     s_capture_load_pending = false;
+@@ -24110,7 +24182,8 @@ session_reboot:
+         std::fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
+         return refuse_start("video_init", "Game window could not be opened",
+             std::string("The picture output could not be created, so the game "
+-                        "cannot start.\n\nSDL_CreateRenderer: ") + SDL_GetError());
++                        "cannot start.\n\nSDL_CreateRenderer: ") + SDL_GetError(),
++            s_player_message_seq, PSX_EXIT_RENDERER);
+     }
+ 
+     /* Present in a logical space of the configured aspect (640x480 at native
+@@ -24141,7 +24214,8 @@ session_reboot:
+             return refuse_start("video_init", "Game window could not be opened",
+                 "There was not enough memory for the picture at " +
+                 std::to_string(tex_scale) + "x internal resolution, so the game "
+-                "cannot start. Choose a lower resolution.");
++                "cannot start. Choose a lower resolution.",
++                s_player_message_seq, PSX_EXIT_RENDERER);
+         }
+     }
+ 
+@@ -24153,7 +24227,8 @@ session_reboot:
+         std::fprintf(stderr, "SDL_CreateTexture failed: %s\n", SDL_GetError());
+         return refuse_start("video_init", "Game window could not be opened",
+             std::string("The picture surface could not be created, so the game "
+-                        "cannot start.\n\nSDL_CreateTexture: ") + SDL_GetError());
++                        "cannot start.\n\nSDL_CreateTexture: ") + SDL_GetError(),
++            s_player_message_seq, PSX_EXIT_RENDERER);
+     }
+   }
+     log_present_cadence();
 diff --git a/runtime/src/mod_runtime.cpp b/runtime/src/mod_runtime.cpp
-index bfcf80de..c774b213 100644
+index 62a93c5e..dae284b4 100644
 --- a/runtime/src/mod_runtime.cpp
 +++ b/runtime/src/mod_runtime.cpp
-@@ -104,10 +104,111 @@ extern "C" void mod_runtime_set_progress_hook(void (*hook)(void)) {
+@@ -106,10 +106,110 @@ extern "C" void mod_runtime_set_progress_hook(void (*hook)(void)) {
      g_progress_hook = hook;
  }
  
@@ -450,7 +418,6 @@ index bfcf80de..c774b213 100644
 +    g_launcher_feature_overrides.clear();
 +    g_launcher_option_overrides.clear();
 +}
-+
 +
  namespace PSXRecompV4 {
  namespace {
@@ -515,204 +482,43 @@ index bfcf80de..c774b213 100644
  bool preparation_continues(float fraction, const char* text, std::string* error) {
      if (!active_prepare_progress || !*active_prepare_progress ||
          (*active_prepare_progress)(fraction,text)) return true;
-@@ -2498,7 +2599,8 @@ bool mod_runtime_commit(const std::filesystem::path& disc_path, std::string* err
+@@ -2785,6 +2885,7 @@ static bool install_plan(RuntimeMods& s, ModResolution plan,
+ bool mod_runtime_commit(const std::filesystem::path& disc_path, std::string* error, bool save_selection) {
+     HostLaunchTimingScope timing(HOST_LAUNCH_COMMIT);
+     RuntimeMods& s = state();
++    const bool use_launcher_overrides = save_selection && have_launcher_overrides();
+     // Base-disc policy cannot be bypassed by disabling every package.
+     if (!required_original_disc_matches(disc_path, error)) return false;
+     s.netplay_view_plan = false;
+@@ -2798,7 +2899,7 @@ bool mod_runtime_commit(const std::filesystem::path& disc_path, std::string* err
          if (error) *error = s.error;
          return false;
      }
 -    if (save_selection && prepared_ticket_matches(disc_path)) {
-+    if (save_selection && !have_launcher_overrides() &&
-+        prepared_ticket_matches(disc_path)) {
++    if (save_selection && !use_launcher_overrides && prepared_ticket_matches(disc_path)) {
          if (!s.provider_preparing) s.ticket_ready = false;
          clear_function_entry_hooks();
          s.disc_extents.clear();
-@@ -2554,11 +2656,26 @@ bool mod_runtime_commit(const std::filesystem::path& disc_path, std::string* err
+@@ -2854,9 +2955,21 @@ bool mod_runtime_commit(const std::filesystem::path& disc_path, std::string* err
      inputs.stable = false;
  #endif
      ModResolution plan;
-+    std::map<std::string, ModSelection> player_selection;
-+    const bool use_launcher_overrides =
-+        save_selection && have_launcher_overrides();
++    /* Resolve launcher overrides over a copy; the real manager (and therefore
++     * save_state) keeps the player's own selection. */
++    ModPackageManager overridden;
++    const ModPackageManager* resolve_manager = &s.manager;
 +    if (use_launcher_overrides) {
-+        /* Resolve over a copy; the real manager (and therefore save_state)
-+         * keeps the player's own selection. */
-+        ModPackageManager overridden = s.manager;
++        overridden = s.manager;
 +        if (!apply_launcher_overrides(overridden, &s.error)) {
 +            if (error) *error = s.error;
 +            return false;
 +        }
-+        player_selection = s.manager.exchange_selections(overridden.selections());
++        resolve_manager = &overridden;
 +    }
      {
          HostLaunchTimingScope resolve_timing(HOST_LAUNCH_RESOLVE);
-         plan = s.manager.resolve(s.game_id, s.exe_sha256, s.disc_sha256);
+-        plan = resolve_with_disc_files(s.manager, s);
++        plan = resolve_with_disc_files(*resolve_manager, s);
          if (plan.ok) resolve_timing.success();
      }
-+    if (use_launcher_overrides)
-+        s.manager.exchange_selections(std::move(player_selection));
      const bool ok = install_plan(s, std::move(plan), save_selection,
-                                  !save_selection, error, &inputs);
-     if (ok) timing.success();
-diff --git a/tools/create_release_archive.py b/tools/create_release_archive.py
-new file mode 100644
-index 00000000..983381b2
---- /dev/null
-+++ b/tools/create_release_archive.py
-@@ -0,0 +1,82 @@
-+#!/usr/bin/env python3
-+"""Create a release archive from a staged game directory.
-+
-+The Windows packager has always written a zip. Linux launchers (and
-+RecompLauncher) expect a tar archive, so the packager can hand the same
-+staged tree to this script instead. Executable bits are preserved from the
-+stage, which is what makes run-flat.sh executable after extraction.
-+
-+Usage:
-+  create_release_archive.py --source dist/stage-game-linux-x64 \
-+                            --output dist/mohu-1.0.0-linux-x64.tar.gz
-+"""
-+
-+from __future__ import annotations
-+
-+import argparse
-+import os
-+import sys
-+import tarfile
-+
-+
-+MODES = {
-+    ".tar": "w",
-+    ".tar.gz": "w:gz",
-+    ".tgz": "w:gz",
-+    ".tar.xz": "w:xz",
-+    ".txz": "w:xz",
-+}
-+
-+
-+def archive_mode(path: str) -> str:
-+    for suffix, mode in MODES.items():
-+        if path.endswith(suffix):
-+            return mode
-+    raise SystemExit(
-+        "error: output must end in .tar, .tar.gz/.tgz or .tar.xz/.txz: " + path
-+    )
-+
-+
-+def add_tree(tar: tarfile.TarFile, source: str, arcname: str) -> None:
-+    info = tar.gettarinfo(source, arcname=arcname)
-+    # Keep content ownership out of the archive; extraction maps it to the
-+    # player. Permissions (including the executable bit) are preserved.
-+    info.uid = 0
-+    info.gid = 0
-+    info.uname = ""
-+    info.gname = ""
-+    if info.isdir():
-+        tar.addfile(info)
-+        for name in sorted(os.listdir(source)):
-+            add_tree(tar, os.path.join(source, name), arcname + "/" + name)
-+    elif info.isreg():
-+        with open(source, "rb") as handle:
-+            tar.addfile(info, handle)
-+    else:
-+        # Symlinks and the like are rare beside a game, but keep them as tar
-+        # describes them rather than silently dropping staged content.
-+        tar.addfile(info)
-+
-+
-+def main() -> int:
-+    parser = argparse.ArgumentParser()
-+    parser.add_argument("--source", required=True)
-+    parser.add_argument("--output", required=True)
-+    args = parser.parse_args()
-+
-+    if not os.path.isdir(args.source):
-+        print(f"error: source is not a directory: {args.source}", file=sys.stderr)
-+        return 1
-+
-+    mode = archive_mode(args.output)
-+    out_dir = os.path.dirname(os.path.abspath(args.output))
-+    if out_dir:
-+        os.makedirs(out_dir, exist_ok=True)
-+    with tarfile.open(args.output, mode) as tar:
-+        for name in sorted(os.listdir(args.source)):
-+            add_tree(tar, os.path.join(args.source, name), name)
-+    return 0
-+
-+
-+if __name__ == "__main__":
-+    raise SystemExit(main())
-diff --git a/tools/package_game_release.sh b/tools/package_game_release.sh
-index 00a3b5ca..215f86d3 100755
---- a/tools/package_game_release.sh
-+++ b/tools/package_game_release.sh
-@@ -25,7 +25,8 @@
- #     [--overlay-cache-root DIR]         # ship a prebuilt overlay shard cache
- #     [--ship-without-overlay-cache-because REASON]
- #     [--no-overlay-toolchain]           # do not bundle overlay_toolchain/
--#     [--stage-only]                    # validate/stage, without ZIP compression
-+#     [--archive zip|tar|tar.gz|tar.xz]  # output format (default: zip)
-+#     [--stage-only]                    # validate/stage, without compression
- #     [--disc-hint "your legally owned disc"] [--version-env RELEASE_VERSION]
- #
- # Overlay cache. The runtime's overlay shard cache is compiled FROM THE DISC,
-@@ -84,6 +85,7 @@ SHIP_WITHOUT_OVERLAY_CACHE_BECAUSE=""
- SHIP_WITHOUT_OVERLAY_CACHE_KEY_BECAUSE=""
- STAGE_OVERLAY_TOOLCHAIN=1
- STAGE_ONLY=0
-+ARCHIVE_FORMAT="zip"
- if [[ -z "${EXCLUDE_DEV_MODS:-}" ]]; then
-   if [[ -n "${CI:-}" ]]; then EXCLUDE_DEV_MODS=1; else EXCLUDE_DEV_MODS=0; fi
- fi
-@@ -113,6 +115,7 @@ while [[ $# -gt 0 ]]; do
-     --ship-without-overlay-cache-because) SHIP_WITHOUT_OVERLAY_CACHE_BECAUSE="${2:?}"; shift 2 ;;
-     --ship-without-overlay-cache-key-because) SHIP_WITHOUT_OVERLAY_CACHE_KEY_BECAUSE="${2:?}"; shift 2 ;;
-     --no-overlay-toolchain) STAGE_OVERLAY_TOOLCHAIN=0; shift ;;
-+    --archive) ARCHIVE_FORMAT="${2:?}"; shift 2 ;;
-     --stage-only) STAGE_ONLY=1; shift ;;
-     --exclude-dev-mods) EXCLUDE_DEV_MODS=1; shift ;;
-     --include-dev-mods) EXCLUDE_DEV_MODS=0; shift ;;
-@@ -242,7 +245,16 @@ printf '%s\n' "${VERSION}" >"${ROOT}/VERSION"
- 
- DIST="${ROOT:?}/dist"
- STAGE="${DIST:?}/stage-game-${ARTIFACT:?}"
--ZIP_NAME="${ZIP_PREFIX:?}-${VERSION:?}${CHANNEL_SUFFIX}-${ARTIFACT:?}.zip"
-+case "${ARCHIVE_FORMAT}" in
-+  zip)    ARCHIVE_EXT=".zip" ;;
-+  tar)    ARCHIVE_EXT=".tar" ;;
-+  tar.gz) ARCHIVE_EXT=".tar.gz" ;;
-+  tar.xz) ARCHIVE_EXT=".tar.xz" ;;
-+  *)
-+    echo "error: --archive must be zip, tar, tar.gz or tar.xz (got '${ARCHIVE_FORMAT}')" >&2
-+    exit 2 ;;
-+esac
-+ZIP_NAME="${ZIP_PREFIX:?}-${VERSION:?}${CHANNEL_SUFFIX}-${ARTIFACT:?}${ARCHIVE_EXT}"
- rm -rf "${STAGE:?}"
- mkdir -p "${STAGE}" "${DIST}"
- if [[ "${STAGE_ONLY}" != 1 ]]; then rm -f "${DIST:?}/${ZIP_NAME:?}"; fi
-@@ -438,6 +450,9 @@ for d in "${DOCS[@]+"${DOCS[@]}"}"; do
-   [[ -f "${ROOT}/${d}" ]] || { echo "error: --doc ${d} not found" >&2; exit 1; }
-   cp -a "${ROOT}/${d}" "${STAGE}/$(basename "${d}")"
- done
-+# A staged shell launcher must stay executable through tar/zip extraction, even
-+# when the source came from a Windows checkout that did not carry the mode bit.
-+find "${STAGE}" -maxdepth 1 -name '*.sh' -exec chmod +x {} + 2>/dev/null || true
- mkdir -p "${STAGE}/saves"
- 
- cat >"${STAGE}/README.txt" <<EOF
-@@ -518,10 +533,15 @@ fi
- find "${STAGE}" -exec touch -c {} + 2>/dev/null || find "${STAGE}" -exec touch {} +
- 
- if [[ "${STAGE_ONLY}" == 1 ]]; then
--  echo "Staged ${STAGE} (ZIP compression skipped)"
-+  echo "Staged ${STAGE} (compression skipped)"
-   exit 0
- fi
- 
--"${PY}" "${SCRIPT_DIR}/create_release_zip.py" --source "${STAGE}" --output "${DIST}/${ZIP_NAME}" >/dev/null
-+case "${ARCHIVE_FORMAT}" in
-+  zip)
-+    "${PY}" "${SCRIPT_DIR}/create_release_zip.py" --source "${STAGE}" --output "${DIST}/${ZIP_NAME}" >/dev/null ;;
-+  *)
-+    "${PY}" "${SCRIPT_DIR}/create_release_archive.py" --source "${STAGE}" --output "${DIST}/${ZIP_NAME}" >/dev/null ;;
-+esac
- echo "Wrote ${DIST}/${ZIP_NAME}"
- du -h "${DIST}/${ZIP_NAME}"

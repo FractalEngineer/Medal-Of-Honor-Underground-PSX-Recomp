@@ -22,9 +22,12 @@ if [[ -z "${BUILD_DIR}" || -z "${ARTIFACT_TAG}" ]]; then
   exit 2
 fi
 
-PACKAGER="${ROOT}/psxrecomp/tools/package_game_release.sh"
+PACKAGER="${ROOT}/scripts/package_game_release.sh"
 if [[ ! -f "${PACKAGER}" ]]; then
-  echo "error: missing ${PACKAGER} (psxrecomp submodule predates bundled releases -- bump it)" >&2
+  PACKAGER="${ROOT}/psxrecomp/tools/package_game_release.sh"
+fi
+if [[ ! -f "${PACKAGER}" ]]; then
+  echo "error: no bundled-release packager found (scripts/package_game_release.sh)" >&2
   exit 1
 fi
 chmod +x "${PACKAGER}" 2>/dev/null || true
