@@ -196,7 +196,8 @@ if(BUILD_TESTING)
     target_include_directories(mohu_mod_binding_options_test PRIVATE
         "${PSXRECOMP_ROOT}/runtime/include" "${PSXRECOMP_ROOT}/recompiler/include"
         "${PSXRECOMP_ROOT}/recompiler/lib/toml11")
-    target_link_libraries(mohu_mod_binding_options_test PRIVATE chdr-static)
+    target_link_libraries(mohu_mod_binding_options_test PRIVATE chdr-static
+        recomp-mod-core::core recomp-image-core::core)
     # GCC 16 defaults to C++20; keep the runtime filesystem string ABI at 17.
     set_target_properties(mohu_mod_binding_options_test PROPERTIES
         CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
