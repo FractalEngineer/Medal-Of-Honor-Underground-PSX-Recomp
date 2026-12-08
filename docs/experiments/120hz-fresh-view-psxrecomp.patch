@@ -1,0 +1,368 @@
+diff --git a/runtime/include/gpu_gl_renderer.h b/runtime/include/gpu_gl_renderer.h
+index 31b922ec..b2172df3 100644
+--- a/runtime/include/gpu_gl_renderer.h
++++ b/runtime/include/gpu_gl_renderer.h
+@@ -146,6 +146,10 @@ void gl_renderer_stereo_stage_reset(void);
+ int gl_renderer_stereo_stage_readback_pair(uint32_t width,uint32_t height,uint8_t *rgba);
+ int gl_renderer_stereo_publish(uint64_t pair_id, uint64_t guest_cycle,
+                                 const int32_t eye_view[2][3]);
++int gl_renderer_mono_publish(uint64_t id, uint64_t guest_cycle);
++void gl_renderer_mono_reset(void);
++int gl_renderer_mono_present(void);
++int gl_renderer_input_view_json(char *out, int cap);
+ void gl_renderer_stereo_reset(void);
+ int gl_renderer_stereo_set_presentation(uint32_t mode);
+ int gl_renderer_local_pair_set_presentation(int enabled);
+diff --git a/runtime/include/mod_plugins.h b/runtime/include/mod_plugins.h
+index 375fc836..1c7808db 100644
+--- a/runtime/include/mod_plugins.h
++++ b/runtime/include/mod_plugins.h
+@@ -866,6 +866,24 @@ typedef struct PSXModStereoFrame {
+ typedef int (*PSXModStereoFn)(struct CPUState*, void*, uint32_t eye);
+ int psx_mod_render_stereo(struct CPUState *cpu, const PSXModStereoFrame *frame,
+                           PSXModStereoFn fn, void *user);
++/* Draw one presentation-only view with the same rollback contract as stereo.
++ * A successful view replaces the next compatible OpenGL present; failed or
++ * stale views fall back to the normal game image. Offline forward play only. */
++int psx_mod_render_mono(struct CPUState *cpu, const PSXModRenderPass *rect,
++                         PSXModRenderPassFn fn, void *user);
++void psx_mod_render_mono_reset(void);
++/* Owner-thread host deadline for optional work at a verified guest wait.
++ * SDL performance-counter ticks; zero means no spare paced interval. Does
++ * not advance or reschedule the pacer. Driver-vsync/interpolated paths refuse. */
++uint64_t psx_mod_render_mono_deadline(void);
++/* Present the successfully published mono image now, after rollback, rather
++ * than waiting for a guest VBlank. Returns zero when presentation is unsafe. */
++int psx_mod_render_mono_present(void);
++/* Optional input-to-view diagnostics (PSX_INPUT_VIEW_TRACE=1). Stamp the
++ * input's SDL performance-counter time onto the image being drawn. In a
++ * render transaction this stamps its staged image; otherwise a VRAM origin.
++ * No simulation or input state is changed. */
++void psx_mod_render_input_stamp(uint64_t input_ticks, uint16_t x, uint16_t y);
+ /* Offline local multiplayer: draw views0/1 from one checkpoint, using the
+  * reversible local-view sandbox. Both must succeed before publication.
+  * Callbacks run with psx_mod_local_view_scope()==1. This never advances the
+diff --git a/runtime/src/debug_server.c b/runtime/src/debug_server.c
+index 367d100d..f8a0936f 100644
+--- a/runtime/src/debug_server.c
++++ b/runtime/src/debug_server.c
+@@ -16012,6 +16012,13 @@ static void handle_latency(int id, const char *json)
+     }
+ }
+ 
++static void handle_input_view_latency(int id, const char *json) {
++    (void)json;
++    static char out[65536];
++    if (!gl_renderer_input_view_json(out, sizeof out)) { send_err(id, "view trace overflow"); return; }
++    send_fmt("{\"id\":%d,\"ok\":true,\"trace\":%s}", id, out);
++}
++
+ /* "vk_perf": last N Vulkan per-frame op counters (allocs/submits/pack/blit/...).
+  * Always-on ring in gpu_vk_renderer.c; used to find which op explodes during a
+  * transition stall. arg count=N (default 60). */
+@@ -16507,6 +16514,7 @@ static const CmdEntry s_commands[] = {
+     { "devtrace_dump",     handle_devtrace_dump },
+     { "devtrace_ctl",      handle_devtrace_ctl },
+     { "latency",           handle_latency },
++    { "input_view_latency", handle_input_view_latency },
+     { "vk_perf",           handle_vk_perf },
+     { "game_options",      handle_game_options },
+     { "stack_profile",     handle_stack_profile },
+diff --git a/runtime/src/gpu_gl_renderer.c b/runtime/src/gpu_gl_renderer.c
+index aa6535bf..314f9705 100644
+--- a/runtime/src/gpu_gl_renderer.c
++++ b/runtime/src/gpu_gl_renderer.c
+@@ -9334,6 +9334,85 @@ int gl_renderer_stereo_publish(uint64_t id, uint64_t cycle, const int32_t view[2
+     return 1;
+ }
+ 
++/* Input correlation is separate from the pad-sampling latency ring: a pad
++ * sample immediately before Swap need not have affected the image at all. */
++typedef struct ViewInputStamp { uint64_t ticks; uint16_t x, y; } ViewInputStamp;
++typedef struct ViewInputRecord { uint64_t event, begin, end; int preview; } ViewInputRecord;
++static ViewInputStamp s_view_stamp[4];
++static uint64_t s_mono_input[2], s_view_last_input;
++static ViewInputRecord s_view_records[512];
++static unsigned s_view_count;
++static int s_view_trace = -1;
++static int view_trace_enabled(void) {
++    if (s_view_trace < 0) {
++        const char *e = getenv("PSX_INPUT_VIEW_TRACE");
++        s_view_trace = e && !strcmp(e, "1");
++    }
++    return s_view_trace;
++}
++void psx_mod_render_input_stamp(uint64_t ticks, uint16_t x, uint16_t y) {
++    if (!view_trace_enabled() || !ticks) return;
++    GL_RT_SYNC("input_view_stamp");
++    if (s_pass_active) { s_mono_input[1 - s_stereo_current] = ticks; return; }
++    unsigned slot = 0;
++    for (unsigned i = 0; i < 4; ++i) {
++        if (s_view_stamp[i].x == x && s_view_stamp[i].y == y) { slot = i; break; }
++        if (s_view_stamp[i].ticks < s_view_stamp[slot].ticks) slot = i;
++    }
++    s_view_stamp[slot] = (ViewInputStamp){ticks, x, y};
++}
++static uint64_t view_input_at(int x, int y) {
++    if (!view_trace_enabled()) return 0;
++    for (unsigned i = 0; i < 4; ++i)
++        if (s_view_stamp[i].x == x && s_view_stamp[i].y == y) return s_view_stamp[i].ticks;
++    return 0;
++}
++static void view_input_presented(uint64_t event, uint64_t begin, int preview) {
++    const uint64_t end = SDL_GetPerformanceCounter();
++    if (!view_trace_enabled() || !event || event <= s_view_last_input || event > begin) return;
++    s_view_last_input = event;
++    s_view_records[s_view_count++ % 512u] = (ViewInputRecord){event, begin, end, preview};
++}
++int gl_renderer_input_view_json(char *out, int cap) {
++    GL_RT_SYNC("input_view_json");
++    int at = snprintf(out, cap, "{\"enabled\":%d,\"frequency\":%llu,\"records\":[",
++                      view_trace_enabled(), (unsigned long long)SDL_GetPerformanceFrequency());
++    const unsigned n = s_view_count < 512u ? s_view_count : 512u;
++    for (unsigned i = 0; i < n && at > 0 && at < cap; ++i) {
++        const ViewInputRecord *r = &s_view_records[(s_view_count - n + i) % 512u];
++        int written = snprintf(out + at, cap - at,
++            "%s{\"event\":%llu,\"begin\":%llu,\"end\":%llu,\"preview\":%d}",
++            i ? "," : "", (unsigned long long)r->event,
++            (unsigned long long)r->begin, (unsigned long long)r->end, r->preview);
++        if (written < 0 || written >= cap - at) return 0;
++        at += written;
++    }
++    if (at < 0 || at + 3 > cap) return 0;
++    memcpy(out + at, "]}", 3);
++    return at + 2;
++}
++
++int gl_renderer_mono_publish(uint64_t id, uint64_t cycle) {
++    GL_RT_SYNC("mono_publish");
++    StereoPair *p = &s_stereo_pair[1 - s_stereo_current];
++    /* Never take over an active stereo or local-pair presenter. */
++    if ((s_stereo_mode != 0 && s_stereo_mode != 3) || p->mask != 1u) return 0;
++    p->id = id;
++    p->cycle = cycle;
++    s_stereo_current = 1 - s_stereo_current;
++    s_stereo_valid = 1;
++    s_stereo_mode = 3;
++    return 1;
++}
++
++void gl_renderer_mono_reset(void) {
++    GL_RT_SYNC("mono_reset");
++    if (s_stereo_mode == 3) {
++        stereo_invalidate();
++        s_stereo_mode = 0;
++    }
++}
++
+ static uint64_t s_xr_begin_pair;
+ int psx_mod_openxr_enable(int enabled) {
+     GL_RT_SYNC("openxr_enable");
+@@ -9633,7 +9712,7 @@ static int stereo_present(int w, int h) {
+     /* Desktop spectator layout while XR runs: default single left eye filled to
+      * the window, PSX_VR_DESKTOP_MIRROR selects 0 legacy / 1 left / 2 SBS / 3 right. */
+     const int mirror = s_stereo_mode != 2 && xr_mirror_active() ? xr_mirror_mode() : 0;
+-    const int solo = (mirror == 1 || mirror == 3);
++    const int solo = s_stereo_mode == 3 || mirror == 1 || mirror == 3;
+     const int solo_eye = (mirror == 3) ? 1 : 0;
+     if (solo)
+         letterbox_rect_aspect(ww, wh, p->tw[solo_eye], p->th[solo_eye], &lx, &ly, &lw, &lh);
+@@ -9658,7 +9737,10 @@ static int stereo_present(int w, int h) {
+     pres_record(GL_PRES_STEREO, p->x, p->y, w, h, lx, ly, lw, lh);
+     hold_capture_drawable();
+     latency_ring_mark(LAT_SWAP_BEGIN);
++    const uint64_t view_begin = SDL_GetPerformanceCounter();
+     gl_swap_with_osd();
++    if (s_stereo_mode == 3)
++        view_input_presented(s_mono_input[s_stereo_current], view_begin, 1);
+     latency_ring_mark(LAT_SWAP_END);
+     s_stereo_presents++; s_probe_swap++;
+     gl_perf_present_exit(0);
+@@ -9668,6 +9750,13 @@ static int stereo_present(int w, int h) {
+     return 1;
+ }
+ 
++int gl_renderer_mono_present(void) {
++    GL_RT_SYNC("mono_present");
++    if (s_stereo_mode != 3 || !s_stereo_valid || s_pass_active) return 0;
++    StereoPair *p = &s_stereo_pair[s_stereo_current];
++    return stereo_present(p->w, p->h);
++}
++
+ /* ---- Desktop spectator mirror -------------------------------------------
+  * stereo_present() draws the live XR eye textures, so this shows the headset
+  * image on the monitor. Default is a single left eye filled to the window;
+@@ -10818,7 +10907,9 @@ static void present_vram_impl(int disp_x, int disp_y, int w, int h, int linear,
+                       (uint32_t)disp_x | ((uint32_t)disp_y << 16));
+     hold_capture_drawable();
+     latency_ring_mark(LAT_SWAP_BEGIN);
++    const uint64_t view_begin = SDL_GetPerformanceCounter();
+     gl_swap_with_osd();
++    view_input_presented(view_input_at(disp_x, disp_y), view_begin, 0);
+     latency_ring_mark(LAT_SWAP_END);
+     s_probe_swap++;
+     gl_perf_present_exit(0);
+diff --git a/runtime/src/main.cpp b/runtime/src/main.cpp
+index 292a5b5c..a2e6eb40 100644
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -4045,6 +4045,20 @@ static int present_should_wall_pace(void) {
+     return g_frame_period_ms > 0.0;
+ }
+ 
++extern "C" uint64_t psx_mod_render_mono_deadline(void) {
++    /* Expose credit, never forgive pacing debt or run guest work in an IRQ.
++     * A blocking driver swap cannot share a sub-VBlank host schedule. */
++    if (!g_gl_active || !sdl_window || psx_get_in_exception() ||
++        g_psx_render_pass_active || psx_netplay_active() ||
++        psx_selfcheck_input_locked() || psx_presentation_fast_forward() ||
++        psx_host_pause_depth() || g_frame_interpolation ||
++        present_effective_swap_interval() != 0 || !present_should_wall_pace()) return 0;
++    const uint64_t now = SDL_GetPerformanceCounter();
++    const uint64_t deadline = s_frame_pacer.next_deadline;
++    const uint64_t period = (uint64_t)(SDL_GetPerformanceFrequency() * g_frame_period_ms / 1000.0);
++    return deadline > now && deadline - now <= period ? deadline : 0;
++}
++
+ static void apply_present_cadence(void) {
+ #ifndef PSX_SDL_NO_RENDER
+     const int interval = present_effective_swap_interval();
+diff --git a/runtime/src/render_pass.c b/runtime/src/render_pass.c
+index ef5923eb..0508c97b 100644
+--- a/runtime/src/render_pass.c
++++ b/runtime/src/render_pass.c
+@@ -1375,6 +1375,35 @@ int psx_mod_render_stereo(CPUState *cpu, const PSXModStereoFrame *frame,
+                           PSXModStereoFn fn, void *user) {
+     return render_pair(cpu,frame,fn,user,0);
+ }
++int psx_mod_render_mono(CPUState *cpu, const PSXModRenderPass *rect,
++                        PSXModRenderPassFn fn, void *user) {
++    static uint64_t serial;
++    if (s_pair_busy || !cpu || !rect || !fn || rect->struct_size < sizeof *rect ||
++        !rect->w || !rect->h || (uint32_t)rect->x + rect->w > 1024u ||
++        (uint32_t)rect->y + rect->h > 512u || psx_netplay_active() ||
++        transaction_status(1) != PSX_MOD_RENDER_PASS_READY) return 0;
++    PSXModRenderPass pass = *rect;
++    pass.alpha_q16 = 0;
++    s_pair_busy = 1;
++    s_plan_serial++;
++    s_baseline_ready = 0;
++    gl_renderer_stereo_stage_reset();
++    const uint64_t cycle = psx_cycle_count;
++    const uint64_t mismatches = s_stats.verify_mismatch;
++    int ok = render_transaction(cpu, &pass, fn, user, 0);
++    if (s_stats.verify_mismatch != mismatches || psx_cycle_count != cycle) ok = 0;
++    if (ok) ok = gl_renderer_mono_publish(++serial, cycle);
++    if (!ok) gl_renderer_stereo_stage_reset();
++    s_baseline_ready = 0;
++    s_pair_busy = 0;
++    return ok;
++}
++void psx_mod_render_mono_reset(void) { gl_renderer_mono_reset(); }
++int psx_mod_render_mono_present(void) {
++    if (s_pair_busy || transaction_status(1) != PSX_MOD_RENDER_PASS_READY ||
++        psx_netplay_active()) return 0;
++    return gl_renderer_mono_present();
++}
+ int psx_mod_render_local_pair(CPUState *cpu, const PSXModStereoFrame *frame,
+                               PSXModStereoFn fn, void *user) {
+     return render_pair(cpu,frame,fn,user,1);
+diff --git a/runtime/tests/test_render_pass_abort.c b/runtime/tests/test_render_pass_abort.c
+index 15354f24..5b21a640 100644
+--- a/runtime/tests/test_render_pass_abort.c
++++ b/runtime/tests/test_render_pass_abort.c
+@@ -241,8 +241,18 @@ int gl_renderer_stereo_publish(uint64_t id, uint64_t cycle, const int32_t view[2
+     s_stereo_published = id;
+     return 1;
+ }
++int gl_renderer_mono_publish(uint64_t id, uint64_t cycle) {
++    (void)cycle;
++    if (s_stereo_mask != 1u) return 0;
++    s_stereo_published = id;
++    return 1;
++}
++void gl_renderer_mono_reset(void) { s_stereo_published = 0; }
+ /* Referenced by render_pass.c's frame tracing and stereo shedding. */
+ void gl_renderer_runtime_diag(uint64_t out[6]) { memset(out, 0, 6 * sizeof *out); }
++int gl_renderer_perf_latest_gpu(double *scene, double *present, uint32_t *age) {
++    (void)scene; (void)present; (void)age; return 0;
++}
+ void gl_renderer_scene_prim_counts(uint64_t *prims, uint64_t *textured) {
+     if (prims) *prims = 0;
+     if (textured) *textured = 0;
+@@ -468,6 +478,7 @@ static void check_live(const Live *a, const char *when) {
+ #undef SAME
+ }
+ 
++int gl_renderer_mono_present(void) { return 1; }
+ int main(void) {
+     CPUState cpu;
+     PSXModRenderPass pass;
+diff --git a/runtime/tests/test_render_pass_sandbox.c b/runtime/tests/test_render_pass_sandbox.c
+index 3f4ed59f..3a9396e3 100644
+--- a/runtime/tests/test_render_pass_sandbox.c
++++ b/runtime/tests/test_render_pass_sandbox.c
+@@ -310,11 +310,21 @@ int gl_renderer_stereo_publish(uint64_t id, uint64_t cycle, const int32_t view[2
+     s_stereo_published = id;
+     return 1;
+ }
++int gl_renderer_mono_publish(uint64_t id, uint64_t cycle) {
++    (void)cycle;
++    if (s_stereo_mask != 1u) return 0;
++    s_stereo_published = id;
++    return 1;
++}
++void gl_renderer_mono_reset(void) { s_stereo_published = 0; }
+ 
+ /* Frame-trace draw/diag inputs and the host clock the stereo shedding and
+  * tracing use. Not GL state this sandbox models, but render_pass.c references
+  * them, so they must exist to link. */
+ void gl_renderer_runtime_diag(uint64_t out[6]) { memset(out, 0, 6 * sizeof *out); }
++int gl_renderer_perf_latest_gpu(double *scene, double *present, uint32_t *age) {
++    (void)scene; (void)present; (void)age; return 0;
++}
+ static uint64_t s_prims_stub;
+ void gl_renderer_scene_prim_counts(uint64_t *prims, uint64_t *textured) {
+     if (prims) *prims = s_prims_stub;
+@@ -889,6 +899,26 @@ static void test_stereo(void) {
+         render_pass_reset_session();
+     }
+ }
++static void test_mono(void) {
++    CPUState cpu = {0};
++    PSXModRenderPass rect = {sizeof rect, 0, 0, 0, 320, 240};
++    render_pass_reset_session(); s_gl_status = 0; s_begin_ok = 1;
++    cpu.gpr[8] = 0x55u;
++    s_ram[0x10000] = 0x7a;
++    uint64_t cycle = psx_cycle_count;
++    CHECK(psx_mod_render_mono(&cpu, &rect, pass_fn, NULL), "mono view publishes");
++    CHECK(s_stereo_mask == 1 && cpu.gpr[8] == 0x55u &&
++          s_ram[0x10000] == 0x7a && psx_cycle_count == cycle,
++          "mono view rolls guest state back");
++    uint64_t published = s_stereo_published;
++    s_capture_fail_eye = 0;
++    CHECK(!psx_mod_render_mono(&cpu, &rect, pass_fn, NULL) &&
++          s_stereo_published == published && !s_stereo_mask,
++          "failed mono capture preserves previous publication");
++    s_capture_fail_eye = -1;
++    psx_mod_render_mono_reset();
++    CHECK(!s_stereo_published, "mono reset clears publication");
++}
+ 
+ /* ---- 4. per-eye trace counters and guest sub-stage spans ---------------- */
+ /* The shape of the game hook's per-eye replay: bracket the guest calls, and let
+@@ -1216,12 +1246,14 @@ static void test_isolated_capture(void) {
+     CHECK(stats.checkpoint_saves==1 && stats.checkpoint_reuses==1,
+           "the pair after a capture captures its own baseline");
+ }
++int gl_renderer_mono_present(void) { return 1; }
+ int main(void) {
+     test_store_policy();
+     test_pass();
+     test_ram_8mb();
+     test_journal();
+     test_stereo();
++    test_mono();
+     test_isolated_capture();
+     test_trace_substages();
+     test_local_view();
