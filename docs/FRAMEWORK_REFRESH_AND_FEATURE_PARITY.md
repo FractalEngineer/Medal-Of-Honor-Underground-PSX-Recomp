@@ -24,15 +24,15 @@ Recheck the upstream tips when implementation starts, then freeze exact SHAs for
 
 - [ ] Integrate Underground first. It exercises RecompLauncher, Windows VR, Linux flat packaging, and the existing MKB and VR settings adapters. Reconcile the runtime CMake and packaging entry points, mod registration, overlay and codegen identity, and nested dependencies.
 - [ ] Compare the launcher patch with upstream behavior one item at a time. Check wrong-disc refusal, process exit codes, `--mod-feature`, `--mod-option`, and Linux archive creation. Keep only compatibility changes still required by the launcher. If a patch remains, apply it before generation and make repeated runs safe. [Existing launcher patch](https://github.com/FractalEngineer/Medal-Of-Honor-Underground-PSX-Recomp/blob/v0.1.7/framework/patches/0001-recomplauncher-support.patch) · [Upstream title packaging changes](https://github.com/RetroPortingToolKit/psxrecomp/pull/1099)
-- [ ] Bring Medal of Honor onto the same pair of revisions. Reuse the integration decisions and keep the first game’s disc identity, executable names, mod IDs, native hooks, and assets. Update both `framework_pins.txt` snapshots from the committed gitlinks.
+- [x] Bring Medal of Honor onto the same pair of revisions. Reuse the integration decisions and keep the first game’s disc identity, executable names, mod IDs, native hooks, and assets. Update both `framework_pins.txt` snapshots from the committed gitlinks.
 - [ ] Regenerate the committed game C for each game using the refreshed emitters and that game’s own disc and seeds. Validate OpenBIOS and emitter stamps, generated-source checks, cold boot, and an overlay transition. Verify memory-card saves and executable-specific savestates independently. Record compatibility failures and create fresh candidate fixtures where needed. [Upstream project setup](https://github.com/RetroPortingToolKit/psxrecomp/blob/5c086f3e/docs/GAME_PROJECT_SETUP.md)
 - [ ] Run the framework-only performance comparison in section 5 before adding gameplay parity changes.
 
 ## 3. Add RecompLauncher support to Medal of Honor
 
-- [ ] Adapt Underground’s manifest for **SLUS-00974**. Verify the boot serial and any dump fingerprints against the supported first-game disc. Use the first game’s actual release artifacts, executable, mod IDs, settings, and save paths. Validate both manifests against the current schema. [Underground manifest](https://github.com/FractalEngineer/Medal-Of-Honor-Underground-PSX-Recomp/blob/v0.1.7/recomplauncher.json) · [Manifest schema](https://recomplauncher.com/schema/recomplauncher.json)
-- [ ] Match launcher controls for MKB enablement, editable bindings, separate look and aim sensitivity, aimed zoom, CRT filter, scanlines, and internal resolution. Verify that hub settings apply when launched from the hub and preserve each user’s stand-alone profile.
-- [ ] Match the Windows VR choices for Off, Current OpenXR runtime, VDXR, SteamVR, and Meta/Oculus. Preserve stand-alone launchers and scripts. Verify explicit launch settings take precedence and that flat play remains the default.
+- [ ] Adapt Underground’s manifest for **SLUS-00974**. Verify the boot serial and any dump fingerprints against the supported first-game disc. Use the first game’s actual release artifacts, executable, mod IDs, settings, and save paths. Validate both manifests against the current schema. [Underground manifest](https://github.com/FractalEngineer/Medal-Of-Honor-Underground-PSX-Recomp/blob/v0.1.7/recomplauncher.json) · [Manifest schema](https://recomplauncher.com/schema/recomplauncher.json) **In progress:** the MoH manifest is authored and JSON-valid; the schema check and a hub install still have to run.
+- [ ] Match launcher controls for MKB enablement, editable bindings, separate look and aim sensitivity, aimed zoom, CRT filter, scanlines, and internal resolution. Verify that hub settings apply when launched from the hub and preserve each user’s stand-alone profile. **In progress:** MoH reads the launcher’s MKB tables through a ported adapter and the manifest exposes the same controls; hub verification is pending.
+- [ ] Match the Windows VR choices for Off, Current OpenXR runtime, VDXR, SteamVR, and Meta/Oculus. Preserve stand-alone launchers and scripts. Verify explicit launch settings take precedence and that flat play remains the default. **In progress:** MoH has a `[vr]` adapter that applies the script profile; precedence is unit-tested, headset verification is pending.
 - [ ] Qualify Windows x64 flat and VR packages and Linux x64 and arm64 flat packages. Exercise a fresh install and an existing-install upgrade through RecompLauncher. Check paths with spaces, correct-disc discovery, save and settings persistence, and user-facing errors for missing, unreadable, or wrong-region images. Confirm the manifest’s messages match the process exit codes.
 - [ ] Qualify the achievements library separately. If achievements are included for Medal of Honor, use first-game campaign conditions and verify each unlock, reload persistence, and stand-alone behavior. [Underground v0.1.7 release scope](https://github.com/FractalEngineer/Medal-Of-Honor-Underground-PSX-Recomp/blob/v0.1.7/docs/release/v0.1.7.md)
 
@@ -41,8 +41,8 @@ Recheck the upstream tips when implementation starts, then freeze exact SHAs for
 | Area | Work and acceptance |
 | --- | --- |
 | MKB aim and weapon swaps | Port Underground’s screen-center reticle and shot-target alignment and aimed zoom handoff to Medal of Honor. Preserve the first game’s scope-exit position fix. Verify impacts while stationary and moving, cycling while aim is held, and releasing capture while scoped. [Underground aim and swap fix](https://github.com/FractalEngineer/Medal-Of-Honor-Underground-PSX-Recomp/commit/4949515) |
-| MKB mounted guns and menus | Verify that vertical mouse movement changes mounted-gun elevation and impacts in Medal of Honor. Add a title-specific clamped pitch path if needed. In both titles, check horizontal traverse, capture and release, wheel cycling, frontend and pause navigation, and saved and reset bindings. |
-| VR sniper scope | Resume the first game’s local 2.5× scope work and match Underground’s native long-range visibility, movement while scoped, and laser and shot alignment. Check grip release, weapon swap, pause, tracking loss, and reconnect. Verify comfort and long-range alignment on a physical headset in both titles after copied-save desktop checks. [Underground scope evidence](vr/SCOPE_RANGE_EVIDENCE_20261103.md) |
+| MKB mounted guns and menus | Verify that vertical mouse movement changes mounted-gun elevation and impacts in Medal of Honor. Add a title-specific clamped pitch path if needed. In both titles, check horizontal traverse, capture and release, wheel cycling, frontend and pause navigation, and saved and reset bindings. **In progress:** both plugins keep the mounted-gun pitch path and the launcher binding overrides; gameplay verification remains. |
+| VR sniper scope | Resume the first game’s local 2.5× scope work and match Underground’s native long-range visibility, movement while scoped, and laser and shot alignment. Check grip release, weapon swap, pause, tracking loss, and reconnect. Verify comfort and long-range alignment on a physical headset in both titles after copied-save desktop checks. [Underground scope evidence](vr/SCOPE_RANGE_EVIDENCE_20261103.md) **In progress:** the checkpointed scope work is merged onto Medal of Honor’s refresh branch (grip-held gate, 2.5× focal zoom applied to both eye views, HUD native-surface gate); `moh_vr_scope_test` passes. Headset checks remain. |
 | VR HUD, controls, and transitions | Verify health and compass readability, mounted one-stick aim, frontend-to-gameplay switching, pause/resume, and desktop mirror. Align docs with the actual A/X mappings. Preserve Underground’s objective camera and crossbow behavior and the first game’s wrist damage-marker removal. |
 | Mouse latency experiment | Keep Underground’s fresh-view work on its own branch. Measure input-to-present latency and frame-time tails against the refreshed OpenGL baseline. Adopt it in both games after a repeatable gain and clean gameplay and pacing checks. |
 
@@ -108,3 +108,45 @@ Recheck the upstream tips when implementation starts, then freeze exact SHAs for
   `recomplauncher.json`, the 11-package mod catalog, the recomp-ui and
   achievements notices, and the five Windows VR/Run launchers. Linux package
   builds and the RecompLauncher install/upgrade flows still need a Linux host.
+
+### 2026-12-08 — Medal of Honor refresh and launcher support
+
+- Checkpointed the in-progress 2.5× scope, native-surface gate and HUD work on
+  `work/vr-scope` (`eaef0ad`) and restored the shipped
+  `RunVR-SteamVR-Pace.bat` the working tree had deleted. Created
+  `work/framework-refresh` from its `master`.
+- Pinned the same pair (`psxrecomp` `5c086f3e`, `recomp-ui` `5c4af8d1`) with
+  the same nested shared cores and recomp-net, updated `framework_pins.txt`
+  from the gitlinks, and fixed the same shared-core include in the mod binding
+  options test.
+- Configured, built and tested `build-release` (ENHANCED, PGXP, OpenXR on):
+  `ctest` 18/18 pass. Regenerated the game C (45 full shards instead of 25)
+  and rebuilt against it.
+- Cold boot on `PSX_BENCH_WINDOW=1:900` completed normally in 8.7 s with
+  88.4 % native / 11.6 % interpreted instructions and no start refusal.
+- `recomplauncher.json` authored for **SLUS-00974** (ISO 9660 `SLUS_009.74`,
+  USA dump size 742258272 / CRC32 `c25ddc45`) with the same Display, VR, MKB,
+  bindings, CRT/scanlines, internal-resolution, save and exit-code contract as
+  Underground.
+- Added `controls/mouse_keyboard/moh_mkb_launcher.[ch]` and wired it into the
+  MKB plugin: a launcher start reads `[mkb]` / `[mkb_bindings]` from
+  `MOH_LAUNCHER_CONFIG` (only when `RECOMPLAUNCHER` is set) and applies the
+  look/aim sensitivity, aimed zoom and friendly-name bindings over the saved
+  selection for that launch only.
+- Added `vr/moh_vr_launcher.[ch]`: a launcher start reads `[vr]` and applies
+  the same VR profile the Windows scripts use (runtime manifest, stereo,
+  head frustum, movement, menu surface, laser, weapon aim, units and scales)
+  before the VR plugin reads its environment. Explicit VR environment still
+  wins.
+- New unit tests cover both adapters (`moh_mkb_launcher_test`,
+  `moh_vr_launcher_test`), and a headless launcher-style start (120 frames)
+  booted to a normal exit.
+- Restored the title-owned packager for MoH as well, with the Linux
+  `run-flat.sh` and the Windows Run launchers staged into their archives.
+- Merged the checkpointed VR scope/HUD native-surface work onto the refresh
+  branch. It compiles against `5c086f3e` and `moh_vr_scope_test` passes;
+  the 2.5× focal zoom now applies to both eye views from the right grip.
+- Packaged `dist/moh-0.1.7-windows-x64.zip` (27 MB) from a public tree. It
+  contains the executable, OpenBIOS and notice, `game.toml`, the version
+  stamp, `recomplauncher.json`, the 9-package mod catalog, and RunFlat plus
+  the four RunVR launchers. `ctest` 19/19 pass.
