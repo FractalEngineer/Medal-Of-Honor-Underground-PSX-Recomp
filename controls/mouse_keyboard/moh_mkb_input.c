@@ -35,12 +35,32 @@ void mohu_mkb_mouse_take(MohuMkbMouse* state, int64_t* yaw, int64_t* pitch) {
 
 void mohu_mkb_mouse_take_scaled(MohuMkbMouse* state, double gain,
                                 int64_t* yaw, int64_t* pitch) {
-    if (!state || !yaw || !pitch || !isfinite(gain) || gain <= 0 || gain > 8) return;
+    if (!mohu_mkb_mouse_peek_scaled(state, gain, yaw, pitch)) return;
+    const double scale = gain * 65536.0;
+    state->pending_x -= (double)*yaw / scale;
+    state->pending_y += (double)*pitch / scale;
+}
+
+int mohu_mkb_mouse_peek_scaled(const MohuMkbMouse* state, double gain,
+                               int64_t* yaw, int64_t* pitch) {
+    if (!state || !yaw || !pitch || !isfinite(gain) || gain <= 0 || gain > 8 ||
+        !isfinite(state->pending_x) || !isfinite(state->pending_y) ||
+        fabs(state->pending_x) > 1000000.0 || fabs(state->pending_y) > 1000000.0)
+        return 0;
     const double scale = gain * 65536.0;
     *yaw = (int64_t)(state->pending_x * scale);
     *pitch = -(int64_t)(state->pending_y * scale);
-    state->pending_x -= (double)*yaw / scale;
-    state->pending_y += (double)*pitch / scale;
+    return 1;
+}
+
+int mohu_mkb_mouse_preview_angles(const MohuMkbMouse* state, double gain,
+                                  int32_t pitch, int32_t yaw,
+                                  int32_t* next_pitch, int32_t* next_yaw) {
+    int64_t dyaw, dpitch;
+    if (!next_pitch || !next_yaw ||
+        !mohu_mkb_mouse_peek_scaled(state, gain, &dyaw, &dpitch)) return 0;
+    mohu_mkb_angles(pitch, yaw, dpitch, dyaw, next_pitch, next_yaw);
+    return 1;
 }
 
 void mohu_mkb_view_matrix(int32_t pitch, int32_t yaw, const int32_t eye[3],

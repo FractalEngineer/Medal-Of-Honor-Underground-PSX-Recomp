@@ -18,6 +18,9 @@
 static atomic_uint diagnostic_request;
 static int diagnostic_capture;
 static int diagnostic_aim;
+static atomic_uint diagnostic_event_state;
+static uint32_t diagnostic_event_motion;
+static uint64_t diagnostic_event_ticks;
 #endif
 
 #define PLUGIN_ID "mohu.input.mouse-keyboard"
@@ -62,6 +65,26 @@ static double wheel_remainder;
 static int profile_context = -1;
 static double mouse_gain = 0.5, scoped_gain = 0.4;
 static double aimed_zoom = 1.25;
+/* Default-off experiment: one late, rollback-only view between native draws. */
+static int fresh_view_enabled, fresh_view_ready, fresh_view_running;
+static int fresh_view_probe;
+static uint32_t fresh_view_args[4], fresh_view_projection[3];
+static uint32_t fresh_view_owner, fresh_view_camera, fresh_view_tick;
+static uint64_t fresh_view_next, fresh_view_cost;
+static uint64_t mouse_input_ticks, native_input_ticks;
+
+static void pump_mouse(void) {
+    (void)mohu_mkb_pump_local_mouse();
+#ifndef PSX_NO_DEBUG_TOOLS
+    if (atomic_load_explicit(&diagnostic_event_state, memory_order_acquire) == 2u) {
+        const unsigned motion = diagnostic_event_motion;
+        mouse_input_ticks = diagnostic_event_ticks;
+        mohu_mkb_mouse_motion(&mouse, (int)(motion >> 16) - 2048,
+                              (int)(motion & 0xFFFFu) - 2048);
+        atomic_store_explicit(&diagnostic_event_state, 0u, memory_order_release);
+    }
+#endif
+}
 enum { FORWARD, BACKWARD, LEFT, RIGHT, FIRE, AIM, RELOAD, USE, JUMP, CROUCH,
        NEXT_WEAPON, PREV_WEAPON, PAUSE, OBJECTIVES, MENU_UP, MENU_DOWN,
        MENU_LEFT, MENU_RIGHT, MENU_CONFIRM, MENU_BACK, ACTION_COUNT };
@@ -116,6 +139,10 @@ static void reset_look(void) {
     direct_player = prepared_camera = 0;
     preparing = 0;
     reticle_stack = 0;
+    fresh_view_ready = 0;
+    fresh_view_next = 0;
+    mouse_input_ticks = native_input_ticks = 0;
+    if (fresh_view_enabled && !g_psx_render_pass_active) psx_mod_render_mono_reset();
 }
 
 static void reset_weapon_input(void) {
@@ -521,6 +548,202 @@ static double look_gain(uint32_t input) {
     return mouse_gain;
 }
 
+typedef struct FreshViewRequest {
+    uint32_t args[4], projection[3], player, camera;
+    int32_t pitch, yaw;
+} FreshViewRequest;
+
+static void fresh_view_run(CPUState* cpu, uint32_t input);
+
+static int fresh_view_draw(CPUState* cpu, void* user, uint32_t alpha) {
+    (void)alpha;
+    const FreshViewRequest* req = (const FreshViewRequest*)user;
+    const uint32_t context = 0x800A7138u;
+    const uint32_t index = psx_mod_read_word(context + 0x2204u);
+    uint32_t ot = psx_mod_read_word(context + 0x2218u);
+    if (index > 1 || ot < 0x80000000u || ot > 0x801FF800u || (ot & 3u)) return 0;
+    int32_t eye[3], translation[3];
+    int16_t rotation[9];
+    for (unsigned i = 0; i < 3; ++i)
+        eye[i] = (int32_t)psx_mod_read_word(req->camera + 0x220u + 4u * i);
+    mohu_mkb_view_matrix(req->pitch, req->yaw, eye, rotation, translation);
+    for (unsigned i = 0; i < 9; ++i)
+        psx_mod_write_half(req->camera + 0x4FCu + 2u * i, (uint16_t)rotation[i]);
+    for (unsigned i = 0; i < 3; ++i)
+        psx_mod_write_word(req->camera + 0x510u + 4u * i, (uint32_t)translation[i]);
+    psx_mod_write_word(req->player + 0x23Cu, (uint32_t)req->pitch);
+    psx_mod_write_word(req->player + 0x240u, (uint32_t)req->yaw);
+    memcpy(cpu->gte_ctrl + 24, req->projection, sizeof req->projection);
+    const uint32_t ra = cpu->gpr[31];
+    const uint32_t env = context + 16u + 184u * index;
+    /* The transaction captures the y=0 surface regardless of the native
+     * double-buffer index; redirect the replay's draw environment there. */
+    psx_mod_write_half(env + 2u, 0u);
+    psx_mod_write_half(env + 6u, 240u);
+    psx_mod_write_half(env + 10u, 0u);
+    (void)psx_mod_call_guest(cpu, 0x80018BB8u, ra, env, 0, 0, 0);
+    static const uint32_t setup[] = {0xE3000000u, 0xE403BDFFu, 0xE5000000u,
+                                     0xE100060Au, 0xE2000000u, 0xE6000000u};
+    for (unsigned i = 0; i < sizeof setup / sizeof setup[0]; ++i)
+        psx_mod_write_word(0x1F801810u, setup[i]);
+    psx_mod_write_word(0x1F801810u, 0x02000000u);
+    psx_mod_write_word(0x1F801810u, 0u);
+    psx_mod_write_word(0x1F801810u, (240u << 16) | 512u);
+    (void)psx_mod_call_guest(cpu, 0x80053BB4u, ra,
+        req->args[0], req->args[1], req->args[2], req->args[3]);
+    ot = psx_mod_read_word(context + 0x2218u);
+    if (ot < 0x80000000u || ot > 0x801FF800u || (ot & 3u)) return 0;
+    (void)psx_mod_call_guest(cpu, 0x80018B48u, ra, ot + 511u * 4u, 0, 0, 0);
+    psx_mod_render_input_stamp(mouse_input_ticks, 0, 0);
+    return 1;
+}
+
+static void native_view_stamp(CPUState* cpu, uint32_t site) {
+    if (!cpu || site != 0x80018B48u || !active || g_psx_render_pass_active ||
+        cpu->gpr[31] != 0x80053D38u || !native_input_ticks) return;
+    const uint32_t context = 0x800A7138u;
+    const uint32_t index = psx_mod_read_word(context + 0x2204u);
+    if (index > 1u) return;
+    const uint32_t env = context + 16u + 184u * index;
+    psx_mod_render_input_stamp(native_input_ticks, psx_mod_read_half(env),
+                               psx_mod_read_half(env + 2u));
+}
+
+static int fresh_view_skip(CPUState* cpu, uint32_t site) {
+    (void)cpu;
+    if (!fresh_view_enabled || !fresh_view_running || !g_psx_render_pass_active) return 0;
+    if (site == 0x80053CFCu) return code_hash(site, 80u) == 0xA7A38EA0u;
+    if (site == 0x8009D828u) return code_hash(site, 440u) == 0x77C771DEu;
+    if (site == 0x8004356Cu) return code_hash(site, 1588u) == 0x5B83DE00u;
+    return 0;
+}
+
+static void fresh_view_frame(CPUState* cpu, uint32_t site) {
+    if (!fresh_view_enabled || !active || !cpu || g_psx_render_pass_active ||
+        site != 0x80053BB4u) return;
+    psx_mod_counter_add("mohu.mkb.fresh.frame", 1);
+    fresh_view_ready = 0;
+    const uint32_t input = owned_player_input();
+    const uint32_t player = input ? input - SP_PLAYER_INPUT_OFFSET : 0;
+    const uint32_t camera = player ? owned_camera(player) : 0;
+    if (!captured() || !camera || player != direct_player || in_menu() ||
+        (psx_mod_read_word(input) & 0x4000u) || native_aim_weapon(psx_mod_read_byte(input + 93u)) ||
+        !direct_mode_supported(psx_mod_read_word(input + 0x1D4u)) ||
+        code_hash(0x80053BB4u, 240u) != 0xA2BCF1A9u ||
+        code_hash(0x80017628u, 376u) != 0xC04D3214u ||
+        code_hash(0x8009D828u, 440u) != 0x77C771DEu ||
+        code_hash(0x80053CFCu, 80u) != 0xA7A38EA0u ||
+        code_hash(0x8004356Cu, 1588u) != 0x5B83DE00u ||
+        code_hash(0x80018B48u, 112u) != 0x8A6D3CE2u ||
+        code_hash(0x80018BB8u, 192u) != 0x232CC04Bu) {
+        psx_mod_counter_add("mohu.mkb.fresh.guard", 1);
+        psx_mod_render_mono_reset();
+        return;
+    }
+    for (unsigned i = 0; i < 4; ++i) fresh_view_args[i] = cpu->gpr[4u + i];
+    memcpy(fresh_view_projection, cpu->gte_ctrl + 24, sizeof fresh_view_projection);
+    fresh_view_owner = player;
+    fresh_view_camera = camera;
+    fresh_view_tick = psx_mod_read_word(0x80031A6Cu);
+    fresh_view_ready = 1;
+    psx_mod_counter_add("mohu.mkb.fresh.armed", 1);
+    if (fresh_view_probe) fresh_view_run(cpu, input);
+}
+
+static void fresh_view_wait(CPUState* cpu, uint32_t site) {
+    if (!fresh_view_enabled || !fresh_view_ready || !cpu ||
+        g_psx_render_pass_active || site != 0x80017628u || cpu->gpr[4] != UINT32_MAX) return;
+    psx_mod_counter_add("mohu.mkb.fresh.wait", 1);
+    const uint32_t ra = cpu->gpr[31];
+    if (ra != 0x8009D85Cu && ra != 0x8009D884u &&
+        ra != 0x8009D8B8u && ra != 0x8009D8F0u) {
+#ifndef PSX_NO_DEBUG_TOOLS
+        static uint32_t reported_ra;
+        if (reported_ra != ra) {
+            reported_ra = ra;
+            fprintf(stderr, "mohu-mkb-fresh: other VSync query ra=%08X caller=%08X tick=%u elapsed=%u\n", ra,
+                    psx_mod_read_word(cpu->gpr[29] + 16u), psx_mod_read_word(0x80031A6Cu),
+                    psx_mod_read_word(0x80031A6Cu) - fresh_view_tick);
+        }
+#endif
+        return;
+    }
+    psx_mod_counter_add("mohu.mkb.fresh.wait_site", 1);
+    const uint32_t elapsed = psx_mod_read_word(0x80031A6Cu) - fresh_view_tick;
+    const uint32_t input = owned_player_input();
+    if (!input || input - SP_PLAYER_INPUT_OFFSET != fresh_view_owner ||
+        owned_camera(fresh_view_owner) != fresh_view_camera || !captured() || in_menu() || elapsed > 2u) {
+        fresh_view_ready = 0;
+        psx_mod_render_mono_reset();
+        return;
+    }
+    /* Run only inside the native wait, outside IRQ/device service. Borrow
+     * the existing pacer's idle interval; never move its deadline or guest
+     * clock. Sampling happens AFTER the host wait, immediately before draw. */
+    const uint64_t frequency = SDL_GetPerformanceFrequency();
+    const uint64_t period = frequency / 120u;
+    const uint64_t deadline = psx_mod_render_mono_deadline();
+    if (!deadline) return;
+    uint64_t now = SDL_GetPerformanceCounter();
+    if (!fresh_view_next || now > fresh_view_next + period)
+        fresh_view_next = now;
+    for (unsigned views = 0; views < 2u && fresh_view_ready; ++views) {
+        const uint64_t cost = fresh_view_cost ? fresh_view_cost : period;
+        const uint64_t reserve = cost + cost / 4u + frequency / 1000u;
+        const uint64_t at = fresh_view_next > now ? fresh_view_next : now;
+        if (at >= deadline || reserve >= deadline - at) {
+            psx_mod_counter_add("mohu.mkb.fresh.budget", 1);
+            break;
+        }
+        while ((now = SDL_GetPerformanceCounter()) < at) {
+            if (at - now > frequency / 500u) SDL_Delay(1);
+        }
+        fresh_view_run(cpu, input);
+        fresh_view_next += period;
+        now = SDL_GetPerformanceCounter();
+    }
+}
+
+static void fresh_view_run(CPUState* cpu, uint32_t input) {
+    pump_mouse();
+    /* Focus/capture can be revoked by the late event pump. */
+    if (!fresh_view_ready || !captured() || in_menu() ||
+        owned_player_input() != input) return;
+    FreshViewRequest req = {0};
+    memcpy(req.args, fresh_view_args, sizeof req.args);
+    memcpy(req.projection, fresh_view_projection, sizeof req.projection);
+    req.player = fresh_view_owner; req.camera = fresh_view_camera;
+    if (!mohu_mkb_mouse_preview_angles(&mouse, look_gain(input),
+            (int32_t)psx_mod_read_word(req.player + 0x23Cu),
+            (int32_t)psx_mod_read_word(req.player + 0x240u), &req.pitch, &req.yaw)) return;
+    PSXModRenderPass rect = {sizeof rect, 0, 0, 0, 512, 240};
+    const uint64_t start = SDL_GetPerformanceCounter();
+    fresh_view_running = 1;
+    int ok = psx_mod_render_mono(cpu, &rect, fresh_view_draw, &req);
+    fresh_view_running = 0;
+    if (ok && !fresh_view_probe) ok = psx_mod_render_mono_present();
+    const uint64_t duration = SDL_GetPerformanceCounter() - start;
+    fresh_view_cost = duration;
+    psx_mod_counter_add(ok ? "mohu.mkb.fresh.rendered" : "mohu.mkb.fresh.refused", 1);
+#ifndef PSX_NO_DEBUG_TOOLS
+    if (fresh_view_probe)
+        fprintf(stderr, "mohu-mkb-fresh: probe ok=%d duration_ms=%.3f\n", ok,
+                1000.0 * (double)duration / (double)SDL_GetPerformanceFrequency());
+#endif
+    /* An expensive replay must not repeatedly slow the native clock. */
+    if (!ok || (!fresh_view_probe && duration > SDL_GetPerformanceFrequency() / 120u)) {
+        psx_mod_render_mono_reset();
+        fresh_view_ready = 0;
+        psx_mod_counter_add("mohu.mkb.fresh.disabled", 1);
+    }
+}
+
+static void fresh_view_wait_entry(CPUState* cpu, uint32_t site) {
+    if (!fresh_view_enabled || !fresh_view_ready || !cpu ||
+        g_psx_render_pass_active || site != 0x8009D828u) return;
+    psx_mod_counter_add("mohu.mkb.fresh.wait_entry", 1);
+}
+
 static void direct_camera(CPUState* cpu, uint32_t site) {
     if (!cpu || site != 0x8004A744u || !active || g_psx_render_pass_active) return;
 #ifndef PSX_NO_DEBUG_TOOLS
@@ -560,8 +783,10 @@ static void direct_camera(CPUState* cpu, uint32_t site) {
     }
     prepared_camera = 0;
     direct_player = player;
+    pump_mouse();
     int64_t dyaw = 0, dpitch = 0;
     mohu_mkb_mouse_take_scaled(&mouse, look_gain(input), &dyaw, &dpitch);
+    native_input_ticks = mouse_input_ticks;
     const int32_t old_pitch = (int32_t)psx_mod_read_word(player + 0x23Cu);
     int32_t pitch, yaw;
     mohu_mkb_angles(old_pitch, (int32_t)psx_mod_read_word(player + 0x240u),
@@ -724,7 +949,15 @@ static void weapon_update(CPUState* cpu, uint32_t site) {
  * queues a request. It never reads or writes guest state. */
 static int test_motion(const char* args, char* reply, int capacity) {
     int dx, dy, used = 0;
-    if (!strcmp(args, "release")) {
+    if (sscanf(args, "event %d %d %n", &dx, &dy, &used) == 2 && used &&
+        !args[used] && dx >= -2048 && dx < 2048 && dy >= -2048 && dy < 2048) {
+        unsigned empty = 0;
+        if (!atomic_compare_exchange_strong_explicit(&diagnostic_event_state, &empty, 1u,
+                memory_order_acquire, memory_order_relaxed)) return 0;
+        diagnostic_event_ticks = SDL_GetPerformanceCounter();
+        diagnostic_event_motion = ((unsigned)(dx + 2048) << 16) | (unsigned)(dy + 2048);
+        atomic_store_explicit(&diagnostic_event_state, 2u, memory_order_release);
+    } else if (!strcmp(args, "release")) {
         atomic_store_explicit(&diagnostic_request, 1, memory_order_release);
     } else if (sscanf(args, "aim %d %n", &dx, &used) == 1 && used &&
                !args[used] && (dx == 0 || dx == 1)) {
@@ -815,6 +1048,12 @@ static int mouse_eligible(uint32_t native_buttons) {
 
 static void mouse_event(const PSXModMouseEvent* event) {
     if (!event || event->struct_size != sizeof(*event)) return;
+#ifndef PSX_NO_DEBUG_TOOLS
+    /* An explicitly injected diagnostic stream has no focused SDL window.
+     * Its release command/session reset owns its lifetime; physical capture
+     * resets must not silently cancel a headless render/latency probe. */
+    if (diagnostic_capture && event->type == PSX_MOD_MOUSE_RESET) return;
+#endif
     if (event->type == PSX_MOD_MOUSE_RESET ||
         event->type == PSX_MOD_MOUSE_ACQUIRED ||
         event->type == PSX_MOD_MOUSE_HOLD_RELEASE) {
@@ -832,6 +1071,7 @@ static void mouse_event(const PSXModMouseEvent* event) {
         mouse_strafe = 128;
     } else if (event->type == PSX_MOD_MOUSE_MOTION) {
         mohu_mkb_mouse_motion(&mouse, event->dx, event->dy);
+        mouse_input_ticks = SDL_GetPerformanceCounter();
     } else if (event->type == PSX_MOD_MOUSE_WHEEL && mouse_captured) {
         double whole;
         wheel_remainder = modf(wheel_remainder + event->dy, &whole);
@@ -925,6 +1165,8 @@ static int gameplay_pad(const PSXModPadFrame* frame, PSXModPadOutput* out) {
 
 static void deactivate(void) {
     active = 0;
+    if (fresh_view_enabled) psx_mod_render_mono_reset();
+    fresh_view_enabled = fresh_view_ready = 0;
     mouse_captured = 0;
     mouse_strafe = 128;
     restored();
@@ -966,6 +1208,14 @@ static void activate(void) {
         return;
     }
     active = 1;
+    const char* fresh = getenv("MOHU_MKB_FRESH_VIEW");
+    fresh_view_enabled = fresh && fresh[0] == '1' && !fresh[1];
+#ifndef PSX_NO_DEBUG_TOOLS
+    const char* probe = getenv("MOHU_MKB_FRESH_PROBE");
+    fresh_view_probe = fresh_view_enabled && probe && probe[0] == '1' && !probe[1];
+#else
+    fresh_view_probe = 0;
+#endif
 }
 
 PSX_MOD_CONSTRUCTOR(register_mohu_mkb) {
@@ -976,6 +1226,13 @@ PSX_MOD_CONSTRUCTOR(register_mohu_mkb) {
     (void)psx_mod_register_option_changed_plugin(PLUGIN_ID, sensitivity_changed);
     (void)psx_mod_register_function_filter_plugin(PLUGIN_ID, 0x8004C2BCu, precise_view);
     (void)psx_mod_register_function_entry_plugin(PLUGIN_ID, 0x8004A744u, direct_camera);
+    (void)psx_mod_register_function_entry_plugin(PLUGIN_ID, 0x80018B48u, native_view_stamp);
+    (void)psx_mod_register_function_entry_plugin(PLUGIN_ID, 0x80053BB4u, fresh_view_frame);
+    (void)psx_mod_register_function_entry_plugin(PLUGIN_ID, 0x80017628u, fresh_view_wait);
+    (void)psx_mod_register_function_entry_plugin(PLUGIN_ID, 0x8009D828u, fresh_view_wait_entry);
+    (void)psx_mod_register_function_filter_plugin(PLUGIN_ID, 0x80053CFCu, fresh_view_skip);
+    (void)psx_mod_register_function_filter_plugin(PLUGIN_ID, 0x8009D828u, fresh_view_skip);
+    (void)psx_mod_register_function_filter_plugin(PLUGIN_ID, 0x8004356Cu, fresh_view_skip);
     (void)psx_mod_register_function_entry_plugin(PLUGIN_ID, 0x800892C8u, weapon_update);
     (void)psx_mod_register_instruction_plugin(PLUGIN_ID, 0x800891D0u, 0x00408021u, selected_weapon);
     (void)psx_mod_register_instruction_plugin(PLUGIN_ID, 0x800894FCu, 0xAE0201D4u, sniper_controls);

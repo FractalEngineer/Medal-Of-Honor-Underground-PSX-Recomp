@@ -18,6 +18,18 @@ static const uint8_t* test_keyboard(int* count) {
 #define SDL_GetMouseState test_mouse
 #include "moh_mkb.c"
 
+int mohu_mkb_pump_local_mouse(void) { return 0; }
+int psx_mod_render_mono(CPUState* cpu, const PSXModRenderPass* rect,
+                         PSXModRenderPassFn fn, void* user) {
+    (void)cpu; (void)rect; (void)fn; (void)user; return 0;
+}
+void psx_mod_render_mono_reset(void) {}
+uint64_t psx_mod_render_mono_deadline(void) { return 0; }
+int psx_mod_render_mono_present(void) { return 0; }
+void psx_mod_render_input_stamp(uint64_t ticks, uint16_t x, uint16_t y) {
+    (void)ticks; (void)x; (void)y;
+}
+
 static uint32_t test_player = 0x800F0BE0u;
 static uint32_t test_pause, test_split, test_vr, test_weapon;
 static uint32_t test_aim, test_depth;

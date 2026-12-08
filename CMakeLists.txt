@@ -123,10 +123,27 @@ if(MOHU_MKB_RESEARCH)
 else()
     target_sources(psx-runtime PRIVATE
         controls/mouse_keyboard/moh_mkb.c
-        controls/mouse_keyboard/moh_mkb_input.c)
+        controls/mouse_keyboard/moh_mkb_input.c
+        controls/mouse_keyboard/moh_mkb_mouse_pump.cpp)
+    target_include_directories(psx-runtime PRIVATE "${PSXRECOMP_ROOT}/runtime/src")
 endif()
 
 if(BUILD_TESTING)
+    # Exercise the shared rollback transaction in this title's sole build tree.
+    add_executable(mohu_render_pass_sandbox_test
+        "${PSXRECOMP_ROOT}/runtime/tests/test_render_pass_sandbox.c"
+        "${PSXRECOMP_ROOT}/runtime/src/render_pass.c"
+        "${PSXRECOMP_ROOT}/runtime/src/frame_trace.c"
+        "${PSXRECOMP_ROOT}/runtime/src/stereo_shed_policy.c"
+        "${PSXRECOMP_ROOT}/runtime/src/render_pass_plan.c"
+        "${PSXRECOMP_ROOT}/runtime/src/psx_cycles.c"
+        "${PSXRECOMP_ROOT}/runtime/src/timers.c"
+        "${PSXRECOMP_ROOT}/runtime/src/psx_video_timing.c")
+    target_include_directories(mohu_render_pass_sandbox_test PRIVATE "${PSXRECOMP_ROOT}/runtime/include")
+    if(NOT WIN32)
+        target_link_libraries(mohu_render_pass_sandbox_test PRIVATE m)
+    endif()
+    add_test(NAME mohu_render_pass_sandbox_test COMMAND mohu_render_pass_sandbox_test)
     add_executable(mohu_mkb_input_test
         controls/mouse_keyboard/test_moh_mkb.c
         controls/mouse_keyboard/moh_mkb_input.c)

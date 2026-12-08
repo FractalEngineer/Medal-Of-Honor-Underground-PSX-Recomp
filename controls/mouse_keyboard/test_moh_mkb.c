@@ -66,6 +66,35 @@ int main(void) {
     mohu_mkb_mouse_take(&mouse, &dyaw, &dpitch);
     CHECK(dyaw == 0 && dpitch == 0);
 
+    /* Any number of presentation previews leave the native update's complete
+     * displacement intact, including movement arriving between previews. */
+    mohu_mkb_mouse_motion(&mouse, 12.25, -4.5);
+    CHECK(mohu_mkb_mouse_peek_scaled(&mouse, 0.5, &dyaw, &dpitch));
+    CHECK(dyaw == 401408 && dpitch == 147456);
+    int64_t preview_yaw = dyaw, preview_pitch = dpitch;
+    CHECK(mohu_mkb_mouse_peek_scaled(&mouse, 0.5, &dyaw, &dpitch));
+    CHECK(dyaw == preview_yaw && dpitch == preview_pitch);
+    mohu_mkb_mouse_motion(&mouse, 1, 1);
+    CHECK(mohu_mkb_mouse_peek_scaled(&mouse, 0.5, &preview_yaw, &preview_pitch));
+    mohu_mkb_mouse_take_scaled(&mouse, 0.5, &dyaw, &dpitch);
+    CHECK(dyaw == preview_yaw && dpitch == preview_pitch);
+    mohu_mkb_mouse_take_scaled(&mouse, 0.5, &dyaw, &dpitch);
+    CHECK(dyaw == 0 && dpitch == 0);
+    mohu_mkb_mouse_motion(&mouse, 5, 6);
+    CHECK(!mohu_mkb_mouse_peek_scaled(&mouse, NAN, &dyaw, &dpitch));
+    mohu_mkb_mouse_reset(&mouse);
+    CHECK(mohu_mkb_mouse_peek_scaled(&mouse, 0.5, &dyaw, &dpitch));
+    CHECK(dyaw == 0 && dpitch == 0);
+    mohu_mkb_mouse_motion(&mouse, 4, -50);
+    int32_t preview_p, preview_y, committed_p, committed_y;
+    CHECK(mohu_mkb_mouse_preview_angles(&mouse, 0.5, 0x02A90000,
+                                       0x0FFF0000, &preview_p, &preview_y));
+    mohu_mkb_mouse_take_scaled(&mouse, 0.5, &dyaw, &dpitch);
+    mohu_mkb_angles(0x02A90000, 0x0FFF0000, dpitch, dyaw,
+                    &committed_p, &committed_y);
+    CHECK(preview_p == 0x02AA0000 && preview_y == 0x10000);
+    CHECK(preview_p == committed_p && preview_y == committed_y);
+
     /* Tiny motions survive consumption; batching cannot change turn rate. */
     mohu_mkb_mouse_reset(&mouse);
     for (int i = 0; i < 8; ++i) {

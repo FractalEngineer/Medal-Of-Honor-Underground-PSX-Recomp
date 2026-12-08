@@ -8,11 +8,20 @@ typedef struct MohuMkbMouse {
 
 void mohu_mkb_mouse_reset(MohuMkbMouse* mouse);
 void mohu_mkb_mouse_motion(MohuMkbMouse* mouse, double dx, double dy);
+int mohu_mkb_pump_local_mouse(void);
 /* Consume displacement once at the owned simulation update, in Q16 native
  * angle units. Positive mouse Y looks down (negative native pitch). */
 void mohu_mkb_mouse_take(MohuMkbMouse* mouse, int64_t* yaw, int64_t* pitch);
 void mohu_mkb_mouse_take_scaled(MohuMkbMouse* mouse, double gain,
                                 int64_t* yaw, int64_t* pitch);
+/* Read the displacement a native update would consume without consuming it.
+ * A render preview must never own or clear the authoritative input stream. */
+int mohu_mkb_mouse_peek_scaled(const MohuMkbMouse* mouse, double gain,
+                               int64_t* yaw, int64_t* pitch);
+/* Unmounted preview using the same wrap and pitch limits as native input. */
+int mohu_mkb_mouse_preview_angles(const MohuMkbMouse* mouse, double gain,
+                                  int32_t pitch, int32_t yaw,
+                                  int32_t* next_pitch, int32_t* next_yaw);
 /* Native camera rows use scales 2, 5/4, 2. Preserve fractional Q16 pose. */
 void mohu_mkb_view_matrix(int32_t pitch, int32_t yaw, const int32_t eye[3],
                           int16_t rotation[9], int32_t translation[3]);
