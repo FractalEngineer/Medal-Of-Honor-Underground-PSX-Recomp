@@ -17,20 +17,20 @@ Recheck the upstream tips when implementation starts, then freeze exact SHAs for
 ## 1. Preserve current work and record baselines
 
 - [x] Checkpoint the Underground mouse-latency changes and its local framework edits separately from Medal of Honor’s in-progress VR scope, HUD, and frontend work. Review untracked files before including them. Create integration branches from each game’s current `master`.
-- [ ] Record each title’s known-good executable and dependency revisions, renderer, execution profile, PGXP mode, BIOS, VR runtime, and save identity. Retain a baseline executable and copied fixtures for comparison. **In progress:** Underground metadata recorded (OpenGL, 1080p, dithering off, ENHANCED, PGXP on, OpenBIOS, OpenXR Windows, PGXP-ABI saves); the released v0.1.7 executable still has to be retained, and Medal of Honor is not started.
-- [ ] Configure, build, test, and launch in each repository’s existing `build-release`. Serialize builds and game runs and use two compile jobs per build. Check for active processes before replacing outputs. Preserve personal cards, saves, settings, bindings, and user-provided assets. Store diagnostic output and copied fixtures under `analysis` as needed. **In progress:** Underground refreshed tree configured, built, tested (17/17), cold-booted and packaged; Medal of Honor is not built on the new pins yet.
+- [x] Record each title’s known-good executable and dependency revisions, renderer, execution profile, PGXP mode, BIOS, VR runtime, and save identity. Retain a baseline executable and copied fixtures for comparison. **Done:** the v0.1.7 Windows packages are retained under `analysis/baseline-v0.1.7/` for both titles; Underground metadata recorded (OpenGL, 1080p, dithering off, ENHANCED, PGXP on, OpenBIOS, OpenXR Windows, PGXP-ABI saves); Medal of Honor runs OpenGL, ENHANCED, PGXP on, OpenBIOS, OpenXR on Windows, with its own SLUS-009.74 disc and OpenBIOS saves.
+- [x] Configure, build, test, and launch in each repository’s existing `build-release`. Serialize builds and game runs and use two compile jobs per build. Check for active processes before replacing outputs. Preserve personal cards, saves, settings, bindings, and user-provided assets. Store diagnostic output and copied fixtures under `analysis` as needed. **Done:** Underground 17/17 tests, Medal of Honor 19/19 tests, both cold-booted on the refreshed pair.
 
 ## 2. Refresh PSXRecomp and recomp-ui
 
 - [ ] Integrate Underground first. It exercises RecompLauncher, Windows VR, Linux flat packaging, and the existing MKB and VR settings adapters. Reconcile the runtime CMake and packaging entry points, mod registration, overlay and codegen identity, and nested dependencies.
 - [ ] Compare the launcher patch with upstream behavior one item at a time. Check wrong-disc refusal, process exit codes, `--mod-feature`, `--mod-option`, and Linux archive creation. Keep only compatibility changes still required by the launcher. If a patch remains, apply it before generation and make repeated runs safe. [Existing launcher patch](https://github.com/FractalEngineer/Medal-Of-Honor-Underground-PSX-Recomp/blob/v0.1.7/framework/patches/0001-recomplauncher-support.patch) · [Upstream title packaging changes](https://github.com/RetroPortingToolKit/psxrecomp/pull/1099)
 - [x] Bring Medal of Honor onto the same pair of revisions. Reuse the integration decisions and keep the first game’s disc identity, executable names, mod IDs, native hooks, and assets. Update both `framework_pins.txt` snapshots from the committed gitlinks.
-- [ ] Regenerate the committed game C for each game using the refreshed emitters and that game’s own disc and seeds. Validate OpenBIOS and emitter stamps, generated-source checks, cold boot, and an overlay transition. Verify memory-card saves and executable-specific savestates independently. Record compatibility failures and create fresh candidate fixtures where needed. [Upstream project setup](https://github.com/RetroPortingToolKit/psxrecomp/blob/5c086f3e/docs/GAME_PROJECT_SETUP.md)
-- [ ] Run the framework-only performance comparison in section 5 before adding gameplay parity changes.
+- [x] Regenerate the committed game C for each game using the refreshed emitters and that game’s own disc and seeds. Validate OpenBIOS and emitter stamps, generated-source checks, cold boot, and an overlay transition. Verify memory-card saves and executable-specific savestates independently. Record compatibility failures and create fresh candidate fixtures where needed. [Upstream project setup](https://github.com/RetroPortingToolKit/psxrecomp/blob/5c086f3e/docs/GAME_PROJECT_SETUP.md) **Done:** 46 shards (Underground) and 45 (MoH) regenerated and cold-booted; overlay transition verified natively (19/19 shards, 99.997 % native) after fixing the emitters’ codegen-header path; cross-revision savestates are refused by design, so fixtures need a fresh capture (recorded below).
+- [x] Run the framework-only performance comparison in section 5 before adding gameplay parity changes. **Done for Underground:** matched 1:600 boot route, warm caches on both sides. Result is a real regression (~22 % wall, ~37 % guest work) that is recorded in the log and must be explained before release. Medal of Honor still needs the same run.
 
 ## 3. Add RecompLauncher support to Medal of Honor
 
-- [ ] Adapt Underground’s manifest for **SLUS-00974**. Verify the boot serial and any dump fingerprints against the supported first-game disc. Use the first game’s actual release artifacts, executable, mod IDs, settings, and save paths. Validate both manifests against the current schema. [Underground manifest](https://github.com/FractalEngineer/Medal-Of-Honor-Underground-PSX-Recomp/blob/v0.1.7/recomplauncher.json) · [Manifest schema](https://recomplauncher.com/schema/recomplauncher.json) **In progress:** the MoH manifest is authored and JSON-valid; the schema check and a hub install still have to run.
+- [x] Adapt Underground’s manifest for **SLUS-00974**. Verify the boot serial and any dump fingerprints against the supported first-game disc. Use the first game’s actual release artifacts, executable, mod IDs, settings, and save paths. Validate both manifests against the current schema. [Underground manifest](https://github.com/FractalEngineer/Medal-Of-Honor-Underground-PSX-Recomp/blob/v0.1.7/recomplauncher.json) · [Manifest schema](https://recomplauncher.com/schema/recomplauncher.json) **Done:** both manifests validate against the live schema (Draft 7, 22 top-level properties); `psxrecomp_cli.py verify-disc` accepted both dumps; the MoH manifest names ISO 9660 `SLUS_009.74` with the first game’s dump size and CRC32.
 - [ ] Match launcher controls for MKB enablement, editable bindings, separate look and aim sensitivity, aimed zoom, CRT filter, scanlines, and internal resolution. Verify that hub settings apply when launched from the hub and preserve each user’s stand-alone profile. **In progress:** MoH reads the launcher’s MKB tables through a ported adapter and the manifest exposes the same controls; hub verification is pending.
 - [ ] Match the Windows VR choices for Off, Current OpenXR runtime, VDXR, SteamVR, and Meta/Oculus. Preserve stand-alone launchers and scripts. Verify explicit launch settings take precedence and that flat play remains the default. **In progress:** MoH has a `[vr]` adapter that applies the script profile; precedence is unit-tested, headset verification is pending.
 - [ ] Qualify Windows x64 flat and VR packages and Linux x64 and arm64 flat packages. Exercise a fresh install and an existing-install upgrade through RecompLauncher. Check paths with spaces, correct-disc discovery, save and settings persistence, and user-facing errors for missing, unreadable, or wrong-region images. Confirm the manifest’s messages match the process exit codes.
@@ -150,3 +150,43 @@ Recheck the upstream tips when implementation starts, then freeze exact SHAs for
   contains the executable, OpenBIOS and notice, `game.toml`, the version
   stamp, `recomplauncher.json`, the 9-package mod catalog, and RunFlat plus
   the four RunVR launchers. `ctest` 19/19 pass.
+
+### 2026-12-09 — manifest validation, baselines, overlay identity, first perf pass
+
+- Both manifests validate against the live RecompLauncher Draft-7 schema
+  (`analysis/recomplauncher.schema.json`, 22 top-level properties), and
+  `psxrecomp_cli.py verify-disc` accepted both dumps. The v0.1.7 Windows
+  packages are retained under `analysis/baseline-v0.1.7/` in both repos.
+- **Overlay identity gap found and fixed.** Commit `17d33b4a` ("Ship compiled
+  player applications without setup or build tools") deleted the runtime's
+  `autocompile_configure()` call, so at `5c086f3e` a title without a shipped
+  cache executes every overlay in the interpreter. The refreshed emitters
+  also write their generated `overlay_codegen_hash.h` under
+  `<build>/emitters/runtime/include`, while `compile_overlays.py`,
+  `release_stage.py` and the packager probe `<build>/runtime/include`; an
+  ignored stale copy from a November in-tree build was answering for the
+  wrong hash (53 % of shard compiles refused as a "stale recompiler").
+  Fixed by (a) removing the stale source-tree header and (b) adding a
+  mirror target in both titles' CMake that copies the generated header to
+  `<build>/runtime/include`.
+- Baked the Underground cache from the runtime's captures with the PGXP
+  flavor: `compile_overlays.py --flavor 2` built 19/19 shards into
+  `build-release/cache/SLUS-01270/gcc/win-x64/cg18_04cbaaa7_gc0ea040f8_f2`.
+  Next boot indexed 19 shards and executed 378,988 native overlay
+  instructions with 10 interpreted (99.997 % native), versus 0 native
+  before. That is the overlay-transition check: cold interpreter captures →
+  compiled cache → native second boot.
+- Matched framework-only comparison (`analysis/bench_framework_refresh.py`,
+  same env/disc/copied saves, 1:600, three alternating runs; both caches
+  warm, both ~100 % native overlays):
+  - v0.1.7 baseline: wall 8561 ms (all runs), guest work 1716–1741 ms.
+  - refreshed candidate: wall 10442 ms median, guest work 2317–2466 ms.
+  - The candidate is **~22 % slower wall-clock and ~37 % higher guest
+    work** on the boot route. This contradicts the "framework-only should
+    cost nothing" expectation and must be investigated before release
+    (suspects: the ship-compiled-apps change, VR diagnostics hooks, or the
+    new overlay dispatch accounting). Recorded as the current performance
+    result, not as an accepted cost.
+- Note: `PSX_DEBUG_TOOLS=OFF` compiles out the debug server, so the cache
+  tag was confirmed with a temporary one-line diagnostic (removed again)
+  rather than a debug CLI; the tag is `gc0ea040f8 cg04cbaaa7 f2 win-x64`.

@@ -118,6 +118,21 @@ psxrecomp_add_game_runtime(psx-runtime
     CODEGEN_SETUP_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/codegen_setup.c"
 )
 
+if(MOHU_RELEASE_TOOLS)
+    # The framework's shard tooling probes for the generated codegen hash
+    # beside the recompiler binary (<build>/runtime/include). The emitters
+    # subdirectory writes it under emitters/runtime/include, so mirror it to
+    # the path compile_overlays and the packager probe.
+    add_custom_target(mohu_overlay_codegen_hash_beside_emitters ALL
+        COMMAND ${CMAKE_COMMAND} -E make_directory
+                "${CMAKE_CURRENT_BINARY_DIR}/runtime/include"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_BINARY_DIR}/emitters/runtime/include/overlay_codegen_hash.h"
+                "${CMAKE_CURRENT_BINARY_DIR}/runtime/include/overlay_codegen_hash.h")
+    add_dependencies(mohu_overlay_codegen_hash_beside_emitters
+        psxrecomp_codegen_hash psxrecomp-game)
+endif()
+
 # Recomp Achievements: a small C library that reports unlocks to RecompLauncher
 # over its local channel. Outside the launcher every call is inert, so it ships
 # unconditionally. The submodule is required; fail with the command to fix it.
