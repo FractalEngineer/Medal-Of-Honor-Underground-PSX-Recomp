@@ -190,3 +190,19 @@ Recheck the upstream tips when implementation starts, then freeze exact SHAs for
 - Note: `PSX_DEBUG_TOOLS=OFF` compiles out the debug server, so the cache
   tag was confirmed with a temporary one-line diagnostic (removed again)
   rather than a debug CLI; the tag is `gc0ea040f8 cg04cbaaa7 f2 win-x64`.
+
+### 2026-12-09 — Medal of Honor overlay identity
+
+- Applied the same codegen-header mirror to Medal of Honor and removed the
+  stale ignored header from its `psxrecomp` checkout. Its runtime tag is
+  `gc2b8798d0 cg04cbaaa7 f2 win-x64`, game `SLUS-00974`.
+- Baked 11 shards from the 9 boot captures. The next boot indexed all 11 and
+  loaded 2, executing 18,800 native overlay instructions against 303,806
+  interpreted (6 % native). The gap is capture coverage, not the cache
+  mechanism: a cold boot only reaches a slice of the game's overlays.
+- Consequence for the plan: a shipping Medal of Honor cache needs either an
+  operator play-capture session (the runtime still records captures) or the
+  framework's original-disc AOT pipeline (`aot_overlay_pipeline.py release`)
+  with a per-title overlay profile, which the title does not have yet. Medal
+  of Honor's framework-only performance numbers are therefore not yet
+  comparable and are intentionally not recorded as a result.
